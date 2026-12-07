@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "六识",
+    "description": "眼、耳、鼻、舌、身、意：给 agent 装能用的那几识，一个插件一张卡；现在耳识能用。",
+    "detail": "docs/DETAIL.md"
+  }
+}

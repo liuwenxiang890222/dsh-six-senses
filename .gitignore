@@ -1,0 +1,20 @@
+# 运行时与个人数据，不进仓库
+__pycache__/
+*.pyc
+node_modules/
+dist/
+installers/
+logs/
+*.log
+*.zip
+*.bak-*
+plugin-state.json
+allow.json
+personas.json
+setup.json
+reminder-state.json
+.sync-state.json
+settings.json
+wrapup-request.json
+credentials*
+.env
