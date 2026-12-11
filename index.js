@@ -1206,6 +1206,37 @@ export function apply(ctx) {
   }))
 
   ctx.tools.register(textTool({
+    name: 'senses_find',
+    description: 'Find a piece of text on screen and return where it is, so you can click it: OCRs a window or '
+      + 'region, matches the text (spaces ignored) and reports the line box in normalized 0-1 coordinates of '
+      + 'that source. Like senses_read it costs tens of tokens, not image tokens. Use it for buttons and labels '
+      + 'whose position you do not know; pair it with hands_act to click.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        source: { type: 'string', description: 'Where to look: "screen", "window:<hwnd>", "file:<path>", or "clipboard".' },
+        text: { type: 'string', description: 'Text to look for. Matching ignores spaces.' },
+        region: { type: 'object', description: 'Optional crop inside the source, normalized 0-1.', properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } } },
+        scale: { type: 'number', description: 'Upscale before OCR, 1-3. Use 2 for small UI text.' },
+      },
+      required: ['source', 'text'],
+    },
+    async execute(args) {
+      const source = String(args?.source ?? 'screen').trim() || 'screen'
+      const text = String(args?.text ?? '').trim()
+      if (!text) throw new Error('text 不能为空')
+      // 默认放大 2 倍：1 倍时界面小字基本认不出来（今天踩过）
+      const data = await eyeCall('/find', { source, text, region: args?.region, unit: 'norm', scale: args?.scale ?? 2 })
+      if (!data.found) return `（${data.source_name ?? source}）没找到「${text}」，扫了 ${data.lines_scanned} 行`
+      const line = data.line || {}
+      const cx = (line.x + line.w / 2).toFixed(3)
+      const cy = (line.y + line.h / 2).toFixed(3)
+      return `「${line.text}」在 (${cx},${cy})，框 ${line.w.toFixed(3)}x${line.h.toFixed(3)}（归一化）`
+    },
+  }))
+
+  ctx.tools.register(textTool({
     name: 'senses_watch',
     description: 'Keep an eye on a screen source in the background: a resident loop grabs frames a few times a second, compares them, and remembers only what changed. Then each poll returns "did anything change, and what does the changed patch now say" — a few dozen tokens per poll instead of image tokens. This is how to wait for something on screen without staring at it: start, do other work, poll, stop when done. Nothing is recorded while nobody polls; it is not a logger.',
     parameters: {
