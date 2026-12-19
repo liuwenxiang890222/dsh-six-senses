@@ -1,0 +1,38 @@
+{
+  "name": "@local/dsh-six-senses",
+  "version": "0.11.0",
+  "private": true,
+  "description": "六识：眼（屏幕 OCR/像素/找字/变化/锚点）、耳（SenseVoice 听 + 实时语音）、身（SendInput 键鼠 + 轨迹）、声音（溯之音）；鼻舌留位等硬件，意是 agent 自己。",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "listen.ps1",
+    "sidecar",
+    "voice",
+    "tools",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "DEPLOY.md",
+    "requirements-windows.txt"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

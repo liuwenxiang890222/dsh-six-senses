@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "六识",
+    "description": "眼、耳、鼻、舌、身、意：眼识读屏，耳识听/实时对话，身识模拟键鼠手脚；声音是嘴，鼻舌等硬件，意就是 agent 自己。",
+    "detail": "docs/DETAIL.md"
+  }
+}

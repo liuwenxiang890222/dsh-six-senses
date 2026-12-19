@@ -1,0 +1,26 @@
+# 六识 · 系统 Python 3.11 (Windows x64) 依赖
+# 测试版本：2026-12-19 / Python 3.11.9 / Windows 11
+# 安装：python -m pip install -r requirements-windows.txt
+
+# 眼识 OCR / 像素 / 窗口
+pillow==12.3.0
+pywin32==312
+psutil==7.2.2
+winrt-runtime==4.2.0
+winrt-Windows.Foundation==4!10.0.28000.2957
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957
+winrt-Windows.Globalization==4!10.0.28000.2957
+winrt-Windows.Graphics.Imaging==4!10.0.28000.2957
+winrt-Windows.Media.Ocr==4!10.0.28000.2957
+winrt-Windows.Storage==4!10.0.28000.2957
+winrt-Windows.Storage.Streams==4!10.0.28000.2957
+
+# 耳识 / 实时语音 / 声音侧车
+numpy==2.4.6
+sherpa-onnx==2.0.3
+sounddevice==0.5.6
+soundfile==0.14.0
+SoundCard==0.4.6
+edge-tts==7.4.2
+
+# 身识 hands 用 pywin32；其余为 ctypes 标准库。

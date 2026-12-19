@@ -1,0 +1,35 @@
+# 运行时与个人数据，不进仓库
+__pycache__/
+*.pyc
+node_modules/
+dist/
+installers/
+logs/
+*.log
+*.zip
+*.bak-*
+plugin-state.json
+allow.json
+personas.json
+setup.json
+reminder-state.json
+.sync-state.json
+settings.json
+wrapup-request.json
+hotkey.status.json
+pricing.json
+credentials*
+.env
+voice/venv-ps/
+voice/models/**/*.pdz
+
+# 记忆库个人数据（用户从模板生成；绝不能进公开仓库）
+soul.md
+note.md
+judgments.md
+fun.md
+growth.md
+sessions/
+portraits/
+staging/
+legacy/
