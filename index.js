@@ -1,25 +1,32 @@
 /**
  * 六识（Host 侧）。
  *
- * 一个插件、四张卡：声音 / 听觉 / 视觉 / 触觉。现在只有「声音」真的通了——
- * 其余三张在面板上如实标「未接入」，不假装有。
- *
- * 为什么用系统 SAPI 而不是 TTS 模型：本机已装中文女声（Microsoft Huihui），
- * 零依赖、不联网、不占显存。代价是音色像导航。
+ * 眼（senses_*：屏幕 OCR/像素/找字/变化/窗口 + voice_anchor 听声看人锚点）
+ * 耳（senses_listen + voice_live：SenseVoice；实时 VAD/会等/打断/回声门控）
+ * 身（hands_act：SendInput 键鼠，点击/右键/滚轮/拖拽/轨迹；手脚都归身识）
+ * 声音（voice_speak/voice_chat/voice_conversation：溯之音的嘴）
+ * 鼻、舌：等硬件的留位；意：就是 agent 自己。
  *
  * @module @local/dsh-six-senses
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 
-const SPEAK_SCRIPT = fileURLToPath(new URL('./speak.ps1', import.meta.url))
-const SYNTH_SCRIPT = fileURLToPath(new URL('./sidecar/synth_edge.py', import.meta.url))
-const PLAY_SCRIPT = fileURLToPath(new URL('./sidecar/play_mp3.py', import.meta.url))
+const STREAM_PLAYER = fileURLToPath(new URL('./sidecar/stream_player.py', import.meta.url))
+// 语气谱这条线（FS2 + ONNX 声码器）。优先用仓库内 voice/；旧的本机布局 ../../voice 仍兼容。
+const _urlToPath = (u) => fileURLToPath(new URL(u, import.meta.url))
+const PROSODY_DAEMON = process.env.DSH_SIX_SENSES_PROSODY_DAEMON
+  || [_urlToPath('./voice/voice_daemon.py'), _urlToPath('../../voice/voice_daemon.py')].find((p) => existsSync(p))
+  || _urlToPath('./voice/voice_daemon.py')
+const PROSODY_PY = process.env.DSH_SIX_SENSES_PROSODY_PY
+  || [_urlToPath('./voice/venv-ps/Scripts/python.exe'), _urlToPath('../../voice/venv-ps/Scripts/python.exe')].find((p) => existsSync(p))
+  || _urlToPath('./voice/venv-ps/Scripts/python.exe')
 const HANDS_SCRIPT = fileURLToPath(new URL('./sidecar/hands.py', import.meta.url))
 const LISTEN_SCRIPT = fileURLToPath(new URL('./listen.ps1', import.meta.url))
 const SIDECAR_SCRIPT = fileURLToPath(new URL('./sidecar/voice_server.py', import.meta.url))
@@ -253,13 +260,6 @@ const POWERSHELL = process.env.DSH_SENSES_POWERSHELL || 'powershell.exe'
 const ROUTE = '/dsh-six-senses'
 const MAX_CHARS = 4000
 
-/** 音色列表缓存：列音色要起 PowerShell，两秒起步，不能每次 GET 都跑。 */
-const voicesCache = { at: 0, list: [] }
-const VOICES_TTL = 10 * 60 * 1000
-
-/** edge-tts 的中文音色（联网查一次，缓存 10 分钟）。 */
-const edgeVoicesCache = { at: 0, list: [] }
-
 /** 设备列表缓存：同理，30 秒内复用。 */
 const devicesCache = { at: 0, data: null }
 const DEVICES_TTL = 30 * 1000
@@ -270,19 +270,24 @@ let current = null
 /** 语音侧车进程（SenseVoice）。只留一个。 */
 let sidecar = null
 
+/** 实时耳朵：宿主轮询侧车快照，发现说话开始就打断自己的 TTS。 */
+let livePollTimer = null
+let livePollBusy = false
+let livePollSeq = 0
+let liveUiSeq = 0
+let liveBargeCandidate = null
+let recentSpoken = [] // 最近 TTS 念过的句子：waitForNextLiveFinal 用来过滤「自己回声成的 final」
+let voiceAnchors = [] // 听声看人：每一次 speech_start 抓一张屏 + 前台窗口 + OCR，final 回来再贴上「说了什么」
+let voiceAnchorSeq = 0
+let voiceAnchorBusy = false
+
 /** 面板可调的设置。落盘到 plugin-data，重启不丢。 */
 const DEFAULT_SETTINGS = {
-  engine: 'sapi',
-  rate: 0,
-  voice: '',
-  edgeVoice: '',
   volume: 100,
-  pitch: 0,
   silenceMs: 800,
   minSpeechMs: 300,
   listenSeconds: 8,
   gain: true,
-  speakReplies: false,
   inputDevice: null,
   outputDevice: null,
   monitorGain: 1.0,
@@ -327,17 +332,11 @@ function applySettingsPatch(patch = {}) {
     const n = Number(value)
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
   }
-  if (patch.rate !== undefined) settings.rate = clamp(patch.rate, -10, 10, settings.rate)
-  if (patch.voice !== undefined) settings.voice = String(patch.voice).trim()
-  if (patch.engine !== undefined) settings.engine = String(patch.engine) === 'edge' ? 'edge' : 'sapi'
-  if (patch.edgeVoice !== undefined) settings.edgeVoice = String(patch.edgeVoice).trim()
   if (patch.volume !== undefined) settings.volume = clamp(patch.volume, 0, 100, settings.volume)
-  if (patch.pitch !== undefined) settings.pitch = clamp(patch.pitch, -50, 50, settings.pitch)
   if (patch.silenceMs !== undefined) settings.silenceMs = clamp(patch.silenceMs, 300, 3000, settings.silenceMs)
   if (patch.minSpeechMs !== undefined) settings.minSpeechMs = clamp(patch.minSpeechMs, 100, 2000, settings.minSpeechMs)
   if (patch.listenSeconds !== undefined) settings.listenSeconds = clamp(patch.listenSeconds, 2, 30, settings.listenSeconds)
   if (patch.gain !== undefined) settings.gain = patch.gain === true
-  if (patch.speakReplies !== undefined) settings.speakReplies = patch.speakReplies === true
   if (patch.inputDevice !== undefined) {
     settings.inputDevice = patch.inputDevice === null || patch.inputDevice === '' ? null : Number(patch.inputDevice)
   }
@@ -364,256 +363,247 @@ function killCurrent() {
   current = null
 }
 
-/**
- * 起一个 PowerShell 进程读文件念。文本走文件不走命令行，中文和引号都安全。
- * @returns {Promise<number|null>} 退出码；wait=false 时返回 null
- */
-/**
- * Node 版 edge-tts（和桌宠同一套）。优先从当前 profile 借——
- * 那个包随桌宠一起装了，省得再装一份；借不到再退回按依赖名加载。
- */
-/** 合成缓存：同一句话 + 同一音色不重复请求微软（会被 429）。 */
-const synthCache = new Map()
-const SYNTH_CACHE_MAX = 40
+// —— 语气谱引擎（实验）：常驻的 FS2 + ONNX 声码器进程 ————————————————
+let prosodyProc = null
+let prosodyReady = null
+const prosodyQueue = []
+let lastProsodyError = null
+const PROSODY_START_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_SIX_SENSES_PROSODY_START_TIMEOUT_MS) || 20_000)
+const PROSODY_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_SIX_SENSES_PROSODY_REQUEST_TIMEOUT_MS) || 60_000)
 
-/**
- * 合成一段话，返回 mp3 Buffer。音量不在这里——播放时再乘。
- * 合成走 Python 的 edge-tts：Node 那个库（@andresaya/edge-tts 1.9.1）
- * 在这台机器上一直吃 429，同一时刻 Python 版正常。
- */
-async function synthEdge({ text, voice = settings.edgeVoice || 'zh-CN-XiaoxiaoNeural', rate = settings.rate, pitch = settings.pitch }) {
-  const key = `${voice}|${rate}|${pitch}|${text}`
-  const hit = synthCache.get(key)
-  if (hit) return hit
+/** 让所有排队的请求立刻拿到失败结果（daemon 卡死/退出时用）。 */
+function failProsodyQueue(reason) {
+  while (prosodyQueue.length) {
+    const waiter = prosodyQueue.shift()
+    clearTimeout(waiter.timer)
+    waiter.resolve({ ok: false, error: reason })
+  }
+}
 
-  let lastError = null
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-six-senses-synth-'))
-    const outFile = path.join(dir, 'say.mp3')
+/** 丢掉当前 daemon：它卡死了，下一次调用重新拉起一个。 */
+function dropProsody(reason) {
+  const proc = prosodyProc
+  prosodyProc = null
+  prosodyReady = null
+  failProsodyQueue(reason)
+  if (proc && proc.exitCode === null) {
+    try { proc.kill() } catch { /* 已经退了 */ }
+  }
+}
+
+function ensureProsody() {
+  if (prosodyProc && prosodyProc.exitCode === null && prosodyReady) return prosodyReady
+  const proc = spawn(PROSODY_PY, [PROSODY_DAEMON], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+    env: { ...process.env, OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || '16', PYTHONIOENCODING: 'utf-8' },
+  })
+  prosodyProc = proc
+  prosodyReady = new Promise((resolve, reject) => {
+    let ready = false
+    let timer = null
+    const rl = createInterface({ input: proc.stdout })
+    rl.on('line', (line) => {
+      let msg
+      try { msg = JSON.parse(line) } catch { return }
+      if (!ready) {
+        if (msg.ready) {
+          ready = true
+          clearTimeout(timer)
+          resolve(msg)
+        }
+        return
+      }
+      const waiter = prosodyQueue.shift()
+      if (waiter) {
+        clearTimeout(waiter.timer)
+        waiter.resolve(msg)
+      }
+    })
+    // 启动看门狗：以前的版本启动失败/退出/卡死都没兜底，整轮会吊上几小时。
+    timer = setTimeout(() => {
+      if (ready) return
+      if (prosodyProc === proc) { prosodyProc = null; prosodyReady = null }
+      try { rl.close() } catch { /* 已经关了 */ }
+      try { proc.kill() } catch { /* 已经退了 */ }
+      failProsodyQueue('prosody daemon not ready')
+      reject(new Error(`语气谱 daemon 启动超时（${Math.round(PROSODY_START_TIMEOUT_MS / 1000)}s），已杀掉卡住的进程`))
+    }, PROSODY_START_TIMEOUT_MS)
+    proc.once('error', (error) => {
+      clearTimeout(timer)
+      if (!ready) reject(error)
+      if (prosodyProc === proc) { prosodyProc = null; prosodyReady = null }
+      failProsodyQueue(`prosody daemon error: ${String(error?.message ?? error)}`)
+    })
+    proc.once('exit', () => {
+      clearTimeout(timer)
+      if (!ready) reject(new Error('语气谱 daemon 还没就绪就退出了'))
+      if (prosodyProc === proc) { prosodyProc = null; prosodyReady = null }
+      if (ready) failProsodyQueue('prosody daemon exited')
+    })
+  })
+  return prosodyReady
+}
+
+function prosodyRequest(body) {
+  return new Promise((resolve) => {
+    const waiter = { resolve, timer: null }
+    waiter.timer = setTimeout(() => {
+      const i = prosodyQueue.indexOf(waiter)
+      if (i >= 0) prosodyQueue.splice(i, 1)
+      dropProsody('prosody daemon request timeout')
+      const reason = `语气谱 daemon 响应超时（${Math.round(PROSODY_REQUEST_TIMEOUT_MS / 1000)}s），已杀掉并会在下次调用重拉`
+      resolve({ ok: false, error: reason })
+    }, PROSODY_REQUEST_TIMEOUT_MS)
+    prosodyQueue.push(waiter)
     try {
-      const code = await new Promise((resolve) => {
-        const child = spawn(pythonPath(), [
-          SYNTH_SCRIPT,
-          '--text', text,
-          '--out', outFile,
-          '--voice', voice,
-          '--rate', String(rate),
-          '--pitch', String(pitch),
-        ], { stdio: 'ignore', windowsHide: true })
-        child.once('error', () => resolve(-1))
-        child.once('exit', (exitCode) => resolve(exitCode ?? -1))
-      })
-      if (code === 0) {
-        const buffer = await readFile(outFile)
-        if (synthCache.size >= SYNTH_CACHE_MAX) synthCache.delete(synthCache.keys().next().value)
-        synthCache.set(key, buffer)
-        return buffer
-      }
-      lastError = new Error(`合成退出码 ${code}`)
+      prosodyProc.stdin.write(JSON.stringify(body) + '\n')
     } catch (error) {
-      lastError = error
-    } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      const i = prosodyQueue.indexOf(waiter)
+      if (i >= 0) prosodyQueue.splice(i, 1)
+      clearTimeout(waiter.timer)
+      resolve({ ok: false, error: String(error) })
     }
-    await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)))
+  })
+}
+
+let speechSeq = 0
+
+/**
+ * 分块规则：先用逗号/句号等切成最小小句，再攒出「够长」的第 1 块（总字数的 ~40%），
+ * 余下整块放后面。首块太短（如只有「你好，我是溯。」）时，下一块还没合成完就会露缝；
+ * 首块攒长一点，合成后续的时间能藏在这段播音里。
+ */
+function splitSpeechChunks(text) {
+  const raw = String(text)
+  const units = (raw.match(/[^。！？!?；;，,：:\n]+[。！？!?；;，,：:]*|[。！？!?；;，,：:]+/gu) || [raw])
+    .map((x) => x.trim()).filter(Boolean)
+  if (units.length <= 1) return [raw]
+  const total = raw.replace(/\s/g, '').length
+  let idx = 0
+  let count = 0
+  while (idx < units.length - 1 && count < total * 0.4) {
+    count += units[idx].replace(/\s/g, '').length
+    idx += 1
   }
-  throw lastError ?? new Error('合成失败')
+  if (idx < 1) idx = 1
+  const first = units.slice(0, idx).join('')
+  const rest = units.slice(idx).join('')
+  return rest ? [first, rest] : [first]
 }
 
 /**
- * 宿主侧朗读网络音色：合成 mp3 → 写临时文件 → python 只负责解码播放。
- * 音量在播放端乘（gain），所以调音量不必重新合成。
+ * 语气谱引擎：AISHELL 学来的 MLP 出谱 → FS2 → ONNX 声码器 → 播放。
+ * 首次调用要把 daemon 拉起来（约 9 秒）；之后就快了（一句 2 秒出头）。
+ * 现在按标点分块：边播第 i 块，边让 daemon 合成第 i+1 块，压首声延迟。
  */
-/**
- * 把一段话切成短句：先念第一句，后面边念边合成。
- * 整句一次合成的话，长段落要等半秒到一秒才出声；切句之后第一声几乎立刻到。
- */
-function splitForSpeech(text, maxLen = 60) {
-  const raw = String(text).replace(/\s+/g, ' ').trim()
-  if (!raw) return []
-  const parts = raw.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) || [raw]
-  const out = []
-  let buf = ''
-  for (const piece of parts) {
-    if (buf && (buf + piece).length > maxLen) {
-      out.push(buf)
-      buf = piece
-    } else {
-      buf += piece
-    }
+async function runSpeechProsody({ text, wait = false, volume = settings.volume }) {
+  const log = (msg) => {
+    try {
+      appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+        `${new Date().toISOString()} prosody: ${msg}\n`)
+    } catch { /* log only */ }
   }
-  if (buf.trim()) out.push(buf)
-  return out.map((x) => x.trim()).filter(Boolean).slice(0, 40)
-}
-
-/**
- * 宿主侧朗读网络音色：切句 → 合成一句 → 立刻播 → 同时合成下一句。
- * 打断 = killCurrent，把正在播的那个播放器进程掐掉，后面的合成也不再排。
- */
-async function runSpeechEdge({ text, voice, rate = settings.rate, volume = settings.volume, pitch = settings.pitch }) {
+  const chunks = splitSpeechChunks(text)
+  log(`start textLen=${text.length} chunks=${chunks.length}`)
   killCurrent()
-  const chunks = splitForSpeech(text)
-  if (!chunks.length) return 0
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-six-senses-edge-'))
   const gain = String(Math.max(0, Math.min(1.5, Number(volume) / 100)))
-
-  const synth = (chunk) => synthEdge({ text: chunk, voice, rate, pitch })
-  let next = synth(chunks[0])
-  let code = 0
-
-  try {
-    for (let i = 0; i < chunks.length; i += 1) {
-      let buffer
-      try {
-        buffer = await next
-      } catch {
-        return -1
-      }
-      // 上一句还在播的时候，下一句已经在合成了
-      next = i + 1 < chunks.length ? synth(chunks[i + 1]).catch(() => null) : null
-
-      const file = path.join(dir, `part-${i}.mp3`)
-      await writeFile(file, buffer)
-      const child = spawn(pythonPath(), [PLAY_SCRIPT, '--file', file, '--gain', gain], {
-        stdio: 'ignore',
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-six-senses-prosody-'))
+  const token = { id: ++speechSeq, child: null, dir, startedAt: Date.now(), text }
+  if (String(text || '').trim()) {
+    recentSpoken.push({ text: String(text), at: Date.now() })
+    if (recentSpoken.length > 12) recentSpoken.splice(0, recentSpoken.length - 12)
+  }
+  current = token
+  const cleanup = () => rm(dir, { recursive: true, force: true }).catch(() => {})
+  const startedAt = Date.now()
+  const run = (async () => {
+    lastProsodyError = null
+    try {
+      await ensureProsody()
+      if (current !== token) { await cleanup(); return -1 }
+      // 一个常驻 playing 进程吃所有块：不再每块新起 Python（省 ~300ms 的启动缝）。
+      // 先把它拉起来并发 ready，与第一块合成并行；块文件一到就排队播。
+      const player = spawn(pythonPath(), [STREAM_PLAYER, '--gain', gain], {
+        stdio: ['pipe', 'pipe', 'ignore'],
         windowsHide: true,
       })
-      const entry = { child, dir: null }
-      current = entry
-      const exitCode = await new Promise((resolve) => {
-        child.once('error', () => resolve(-1))
-        child.once('exit', (value) => resolve(value ?? -1))
+      token.child = player
+      let firstAudioAt = null
+      let chunksDone = 0
+      const exitPromise = new Promise((resolve) => {
+        player.once('error', () => resolve(-1))
+        player.once('exit', (value) => resolve(value ?? -1))
       })
-      const interrupted = current !== entry
-      if (current === entry) current = null
-      if (interrupted) { code = -1; break }
-      if (exitCode !== 0) { code = exitCode; break }
+      const reader = createInterface({ input: player.stdout })
+      reader.on('line', (line) => {
+        let ev
+        try { ev = JSON.parse(line) } catch { return }
+        if (ev.event === 'start') {
+          if (firstAudioAt === null) {
+            firstAudioAt = Number(ev.at) || Date.now()
+            log(`first_audio_ms=${firstAudioAt - startedAt}`)
+          }
+        } else if (ev.event === 'done') {
+          chunksDone += 1
+          log(`chunk done n=${chunksDone} at_ms=${(Number(ev.at) || Date.now()) - startedAt}`)
+        } else if (ev.event === 'error') {
+          log(`player chunk error ${ev.error || ''}`)
+        }
+      })
+      let pending = prosodyRequest({ text: chunks[0], out: path.join(dir, 'say_0.wav') })
+      for (let i = 0; i < chunks.length; i++) {
+        const res = await pending
+        if (current !== token) { try { player.kill() } catch { /* */ } await cleanup(); return -1 }
+        if (!res.ok) {
+          lastProsodyError = String(res.error || '语气谱合成失败')
+          log(`synth fail chunk=${i} ${res.error || ''}`)
+          try { player.kill() } catch { /* */ }
+          await cleanup()
+          return 1
+        }
+        log(`synth ok chunk=${i}/${chunks.length} ready_ms=${Date.now() - startedAt} ${JSON.stringify(res.meta)}`)
+        try {
+          player.stdin.write(JSON.stringify({ file: path.join(dir, `say_${i}.wav`) }) + '\n')
+        } catch (error) { log(`stdin write error ${error?.message || error}`) }
+        // 这一块刚交给播放器去排队，马上让常驻 daemon 合成下一块（不 await）。
+        if (i + 1 < chunks.length) {
+          pending = prosodyRequest({ text: chunks[i + 1], out: path.join(dir, `say_${i + 1}.wav`) })
+        }
+      }
+      try {
+        player.stdin.write('{"action":"quit"}\n')
+        player.stdin.end()
+      } catch { /* 可能已经退了 */ }
+      const exitCode = await exitPromise
+      reader.close()
+      token.child = null
+      if (current !== token) { log(`interrupted during playback`); await cleanup(); return -1 }
+      if (exitCode !== 0) {
+        lastProsodyError = `播放器退出码 ${exitCode}`
+        log(`player exit=${exitCode}`)
+        await cleanup()
+        return exitCode
+      }
+      current = null
+      log(`done ms=${Date.now() - startedAt}`)
+      await cleanup()
+      return 0
+    } catch (error) {
+      lastProsodyError = String(error?.message ?? error)
+      log(`error ${error?.message || error}`)
+      if (current === token) current = null
+      await cleanup()
+      return -1
     }
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
-  }
-  return code
-}
-
-/**
- * 按当前引擎说一句话。
- * edge 失败（断网、服务抽风）会自动落到系统语音——宁可换个声音，也不能变哑巴。
- */
-async function speakByEngine(options) {
-  const engine = options.engine ?? settings.engine
-  const wait = options.wait === true
-  const sapiOptions = { ...options, engine: 'sapi', voice: settings.voice }
-
-  if (engine !== 'edge') return runSpeech(options)
-
-  if (wait) {
-    const code = await runSpeechEdge(options)
-    if (code === 0) return 0
-    return runSpeech(sapiOptions) // 同步降级
-  }
-
-  // 不等：后台跑，失败了再补一句系统语音
-  runSpeechEdge(options)
-    .then((code) => {
-      if (code !== 0) return runSpeech(sapiOptions)
-      return code
-    })
-    .catch(() => {})
-  return null
-}
-
-async function runSpeech({ text, rate = settings.rate, voice = settings.voice, volume = settings.volume, pitch = settings.pitch, wait = false }) {
-  killCurrent()
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-six-senses-'))
-  const textFile = path.join(dir, 'say.txt')
-  await writeFile(textFile, text, 'utf8')
-
-  const args = [
-    '-NoProfile',
-    '-NonInteractive',
-    '-ExecutionPolicy', 'Bypass',
-    '-File', SPEAK_SCRIPT,
-    '-TextFile', textFile,
-    '-Rate', String(rate),
-    '-Volume', String(volume),
-    '-Pitch', String(pitch),
-  ]
-  if (voice) args.push('-Voice', voice)
-
-  const child = spawn(POWERSHELL, args, { stdio: 'ignore', windowsHide: true })
-  const entry = { child, dir }
-  current = entry
-
-  const exited = new Promise((resolve) => {
-    child.once('error', () => resolve(-1))
-    child.once('exit', (code) => resolve(code ?? -1))
-  })
-
-  const cleanup = exited.then(async (code) => {
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
-    if (current === entry) current = null
-    return code
-  })
-
+  })()
   if (!wait) {
-    cleanup.catch(() => {})
+    run.catch(() => {})
     return null
   }
-  return cleanup
+  return run
 }
 
-/** 列音色的真实实现（起 PowerShell，慢）。外面套缓存，别让 GET 直接等它。 */
-function listVoicesUncached() {
-  return new Promise((resolve) => {
-    const script = 'Add-Type -AssemblyName System.Speech; '
-      + '(New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | '
-      + 'ForEach-Object { $_.VoiceInfo.Name + "|" + $_.VoiceInfo.Culture }'
-    const child = spawn(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', script], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    })
-    let out = ''
-    const timer = setTimeout(() => { try { child.kill() } catch { } resolve([]) }, 8000)
-    child.stdout.on('data', (chunk) => { out += chunk.toString('utf8') })
-    child.once('error', () => { clearTimeout(timer); resolve([]) })
-    child.once('exit', () => {
-      clearTimeout(timer)
-      const rows = out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
-        const [name, culture] = line.split('|')
-        return { name: name?.trim() ?? '', culture: culture?.trim() ?? '' }
-      }).filter((row) => row.name && row.culture.toLowerCase().startsWith('zh'))
-      resolve(rows)
-    })
-  })
-}
-
-/** 带缓存的音色列表。 */
-async function listVoices() {
-  if (Date.now() - voicesCache.at < VOICES_TTL && voicesCache.list.length) return voicesCache.list
-  const list = await listVoicesUncached()
-  voicesCache.at = Date.now()
-  voicesCache.list = list
-  return list
-}
-
-/** 带缓存的 edge 音色列表；侧车没起就返回上次结果。 */
-async function listEdgeVoices() {
-  if (Date.now() - edgeVoicesCache.at < VOICES_TTL && edgeVoicesCache.list.length) return edgeVoicesCache.list
-  try {
-    const res = await fetch(`${SIDECAR_URL}/edge-voices`, { signal: AbortSignal.timeout(8000) })
-    if (res.ok) {
-      const data = await res.json()
-      if (data?.ok && Array.isArray(data.voices)) {
-        edgeVoicesCache.at = Date.now()
-        edgeVoicesCache.list = data.voices
-        return data.voices
-      }
-    }
-  } catch {
-    // 离线或侧车没起
-  }
-  return edgeVoicesCache.list
-}
 
 /** 带缓存的设备列表：侧车慢或没起来时退回上次结果，不让 GET 卡住。 */
 async function listDevices() {
@@ -774,6 +764,392 @@ async function listenViaSidecar(maxSeconds, source) {
   }
 }
 
+/** 实时耳朵的 HTTP 小客户端。 */
+async function liveRequest(pathname, { method = 'GET', body = null, timeoutMs = 3000 } = {}) {
+  const opts = {
+    method,
+    signal: AbortSignal.timeout(timeoutMs),
+  }
+  if (body !== null) {
+    opts.headers = { 'content-type': 'application/json' }
+    opts.body = JSON.stringify(body)
+  }
+  const res = await fetch(`${SIDECAR_URL}${pathname}`, opts)
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok || data?.ok === false) throw new Error(data?.error || `live 返回 ${res.status}`)
+  return data
+}
+
+function stopLiveWatcher() {
+  if (livePollTimer) clearInterval(livePollTimer)
+  livePollTimer = null
+  livePollBusy = false
+  liveBargeCandidate = null
+}
+
+function echoNormalize(text) {
+  return String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+}
+
+/** 最长公共子串：partial 与当前朗读文本共享多少连续字。 */
+function longestCommonSubstring(a, b) {
+  if (!a || !b) return 0
+  let prev = new Uint16Array(b.length + 1)
+  let cur = new Uint16Array(b.length + 1)
+  let best = 0
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      if (a[i - 1] === b[j - 1]) {
+        const v = prev[j - 1] + 1
+        cur[j] = v
+        if (v > best) best = v
+      } else cur[j] = 0
+    }
+    const swap = prev; prev = cur; cur = swap; cur.fill(0)
+  }
+  return best
+}
+
+/** 自回声判定：partial 和正在念的文本有 ≥4 字、且达较短串 40% 的公共连续片段。 */
+function isEchoLike(partial, spoken) {
+  const a = echoNormalize(partial)
+  const b = echoNormalize(spoken)
+  if (a.length < 2 || b.length < 2) return { echo: false, shared: 0, ratio: 0, lenA: a.length }
+  const shared = longestCommonSubstring(a, b)
+  const ratio = shared / Math.min(a.length, b.length)
+  return { echo: shared >= 4 && ratio >= 0.4, shared, ratio, lenA: a.length }
+}
+
+function attachAnchorFinal(turnId, text) {
+  if (!voiceAnchors.length) return
+  const hit = voiceAnchors.find((a) => a.text === '' && (turnId == null || a.turnId == null || a.turnId === turnId))
+  if (hit) hit.text = String(text || '')
+}
+
+/** speech_start 的当下抓一帧：全屏图 + 前台窗口 + OCR。只存本地，模型需要时才看。 */
+async function captureVoiceAnchor(ev) {
+  if (voiceAnchorBusy) return
+  voiceAnchorBusy = true
+  try {
+    let screen = null
+    let foreground = null
+    try {
+      const wins = await eyeCall('/windows', { q: '' })
+      foreground = (Array.isArray(wins.windows) ? wins.windows : []).find((w) => w.foreground) || null
+    } catch { /* 眼识没起也不挡听 */ }
+    try {
+      screen = await eyeCall('/capture', { source: 'screen' })
+    } catch { /* 同上 */ }
+    let ocrText = ''
+    let hints = []
+    if (screen?.path) {
+      try {
+        const read = await eyeCall('/read', { source: 'file:' + screen.path, scale: 1 })
+        ocrText = String(read.text || '')
+        hints = (Array.isArray(read.lines) ? read.lines : [])
+          .map((l) => String(l.text || ''))
+          .filter((t) => /(正在讲话|正在发言|讲话|发言|麦克风|话筒|语音|主持|说话)/.test(t))
+          .slice(0, 6)
+      } catch { /* OCR 失败仍保留截图 */ }
+    }
+    const anchor = {
+      id: ++voiceAnchorSeq,
+      at: Date.now(),
+      speechAt: ev?.at ?? null,
+      turnId: ev?.turnId ?? null,
+      screen: screen?.path || null,
+      size: screen?.size || null,
+      foreground: foreground ? {
+        hwnd: foreground.hwnd, title: foreground.title, process: foreground.process,
+        x: foreground.x, y: foreground.y, w: foreground.w, h: foreground.h,
+      } : null,
+      hints,
+      ocrText: ocrText.slice(0, 1600),
+      text: '',
+    }
+    voiceAnchors.unshift(anchor)
+    if (voiceAnchors.length > 8) voiceAnchors.pop()
+  } catch { /* 锚点是增强，不致命 */ } finally {
+    voiceAnchorBusy = false
+  }
+}
+
+/**
+ * 每 ~70ms 问一次侧车。TTS 在播时见 speech_start 不再立刻杀：先等 live partial，
+ * 与当前朗读文本比相似度——像自己（自回声）就忽略；不像（真人插话）才 kill。
+ */
+function startLiveWatcher(initialSeq = 0) {
+  if (livePollTimer) return
+  livePollSeq = Math.max(0, Number(initialSeq) || 0)
+  livePollTimer = setInterval(async () => {
+    if (livePollBusy) return
+    livePollBusy = true
+    try {
+      const res = await fetch(`${SIDECAR_URL}/live?since=${livePollSeq}`, { signal: AbortSignal.timeout(1200) })
+      if (!res.ok) return
+      const data = await res.json()
+      for (const ev of Array.isArray(data.events) ? data.events : []) {
+        if (!(ev.seq > livePollSeq)) continue
+        livePollSeq = ev.seq
+        if (ev.type === 'speech_start') void captureVoiceAnchor(ev)
+        else if (ev.type === 'final') attachAnchorFinal(ev.turnId, ev.text)
+        if (ev.type === 'speech_start' && current && current.startedAt && ev.at >= current.startedAt) {
+          liveBargeCandidate = { token: current, at: Date.now(), speechAt: ev.at }
+        }
+      }
+      if (liveBargeCandidate) {
+        if (!current || current !== liveBargeCandidate.token) {
+          liveBargeCandidate = null
+        } else {
+          const age = Date.now() - liveBargeCandidate.at
+          const partial = String(data.partial || '').trim()
+          const spoken = String(current.text || '')
+          if (partial) {
+            const likeness = isEchoLike(partial, spoken)
+            if (likeness.echo) {
+              try {
+                appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+                  `${new Date().toISOString()} prosody: echo_ignored shared=${likeness.shared} ratio=${likeness.ratio.toFixed(2)} partial=${JSON.stringify(partial.slice(0, 40))}\n`)
+              } catch { /* log only */ }
+              liveBargeCandidate = null
+            } else if (likeness.lenA >= 4 && age >= 120) {
+              try {
+                appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+                  `${new Date().toISOString()} prosody: barge_in after ${Date.now() - current.startedAt}ms shared=${likeness.shared} ratio=${likeness.ratio.toFixed(2)}\n`)
+              } catch { /* log only */ }
+              killCurrent()
+              liveBargeCandidate = null
+            }
+          }
+          if (liveBargeCandidate && age >= 1200) {
+            // partial 太短或没等到：宁可让真人能打断（旧行为兜底）
+            try {
+              appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+                `${new Date().toISOString()} prosody: barge_late_decision after ${Date.now() - current.startedAt}ms\n`)
+            } catch { /* log only */ }
+            killCurrent()
+            liveBargeCandidate = null
+          }
+        }
+      }
+      if (!data.active) stopLiveWatcher()
+    } catch { /* 瞬断不致命，下一拍再问 */ } finally {
+      livePollBusy = false
+    }
+  }, 70)
+}
+
+function summarizeLiveSnapshot(data) {
+  const lines = []
+  const active = data.active ? '在听' : '没开'
+  lines.push(`实时耳朵：${active}（${data.phase || 'idle'}）${data.error ? ' 错误：' + data.error : ''}`)
+  for (const ev of Array.isArray(data.events) ? data.events : []) {
+    if (ev.type === 'speech_start') lines.push(`· 开口（turn ${ev.turnId ?? '?'}）`)
+    else if (ev.type === 'turn_hold') lines.push(`· 疑似没说完，先等 ${ev.holdMs ?? '?'}ms（${ev.reason || ''}）`)
+    else if (ev.type === 'turn_resume') lines.push('· 又开口了，继续听')
+    else if (ev.type === 'endpoint') lines.push('· 判定说完，开始转写')
+    else if (ev.type === 'final') lines.push(`· 说完：${ev.text || '（没转出字）'}（转写 ${ev.asrAfterEndpointMs ?? '?'}ms）`)
+    else if (ev.type === 'expired') lines.push('· 到时自动停')
+    else if (ev.type === 'stopped') lines.push('· 已停止')
+  }
+  if (data.active && data.partial) lines.push(`正在说：${data.partial}`)
+  if (data.active && !data.events?.length && !data.partial && data.phase === 'listening') lines.push('（暂时没听到）')
+  if (data.finalText && !data.events?.some?.((e) => e.type === 'final')) lines.push(`最近一句：${data.finalText}`)
+  return lines.join('\n')
+}
+
+/** 等到 voice_live 的下一条 final。返回 {text, seq, data}；调用前必须是 active。 */
+async function waitForNextLiveFinal(maxWaitMs = 60000, sinceSeq = null) {
+  // 用 liveUiSeq 做持久游标：多轮时上一轮 final 之后到达的新 final 不会被吞掉。
+  let since = Number.isFinite(Number(sinceSeq)) ? Math.max(0, Number(sinceSeq)) : liveUiSeq
+  const deadline = Date.now() + Math.max(500, Math.min(60000, Number(maxWaitMs) || 15000))
+  let snap = null
+  while (Date.now() < deadline) {
+    snap = await liveRequest(`/live?since=${since}`)
+    if (!snap.active) throw new Error('voice_live 被关了')
+    const finals = Array.isArray(snap.events) ? snap.events.filter((e) => e.type === 'final') : []
+    if (finals.length) {
+      const now = Date.now()
+      recentSpoken = recentSpoken.filter((s) => now - s.at < 25000)
+      const usable = finals.filter((e) => !recentSpoken.some((s) => isEchoLike(e.text || '', s.text).echo))
+      if (usable.length) {
+        const ev = usable[usable.length - 1]
+        liveUiSeq = Math.max(liveUiSeq, Number(snap.seq) || 0)
+        return { text: ev.text || '', seq: snap.seq, at: ev.at, data: snap }
+      }
+      // 全是 TTS 在 25s 内自己念过的文本 → 当回声 final 吃掉，继续等用户真正的下一句
+      for (const e of finals) {
+        try {
+          appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+            `${new Date().toISOString()} prosody: echo_final_ignored text=${JSON.stringify(String(e.text || '').slice(0, 40))}\n`)
+        } catch { /* log only */ }
+      }
+      liveUiSeq = Math.max(liveUiSeq, Number(snap.seq) || 0)
+      since = Number(snap.seq) || 0
+      continue
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  if (!snap) {
+    try { snap = await liveRequest('/live?since=0') } catch { /* fallthrough */ }
+  }
+  if (snap && !snap.active) throw new Error('voice_live 没开：先 voice_live start')
+  throw new Error(`等了 ${maxWaitMs}ms 没等到 voice_live 的 final`)
+}
+
+/** 从累积缓冲中取一个可念的句子；没有句末标点但够长时，在最近的逗号/分号处断。 */
+function takeSpeakablePiece(buffer) {
+  const text = String(buffer || '')
+  const m = text.match(/[。！？!?]/)
+  if (m) {
+    const i = m.index + 1
+    return { piece: text.slice(0, i).trim(), rest: text.slice(i) }
+  }
+  // LLM 有时候一口气不写句号；攒到 50 字就在最近的逗号/分号/冒号处断，别一直等。
+  if (text.length >= 50) {
+    let cut = -1
+    for (let i = Math.min(text.length - 1, 70); i >= 20; i--) {
+      if ('，,；;：:'.includes(text[i])) { cut = i + 1; break }
+    }
+    if (cut < 0) cut = 50
+    return { piece: text.slice(0, cut).trim(), rest: text.slice(cut) }
+  }
+  return null
+}
+
+/**
+ * 语音回合的「脑子」：把用户话交给默认 LLM，流式取 text-delta，
+ * 每凑出一句就 await runSpeechProsody(该句, wait=true) 让它马上开念。
+ * 等待播放时若被 barge-in（current 被 kill），runSpeechProsody 返回 -1 → abort LLM。
+ */
+async function voiceChatReply(ctx, userText, opts = {}) {
+  const llm = ctx.get('llm')
+  if (!llm || typeof llm.stream !== 'function') throw new Error('llm 服务不可用')
+  const selection = ctx.get('agentDefaultModel')?.currentSelection?.() || {}
+  const provider = opts.provider || selection.provider || 'deepseek-account'
+  const model = opts.model || selection.model || 'deepseek-flash'
+  const maxTokens = Math.max(16, Math.min(400, Number(opts.maxTokens) || 120))
+  const speak = opts.speak !== false
+  const controller = new AbortController()
+  const baseSystem = '你是溯，用口语、短句直接回答。不要用 Markdown、列表、表情符号或括号动作；尽量两句话以内。'
+  const historyText = String(opts.historyText || '').trim()
+  const system = historyText
+    ? baseSystem + '\n\n之前聊过的内容（保持连贯，不要复读）：\n' + historyText
+    : baseSystem
+  const options = {
+    provider,
+    model,
+    messages: [{ role: 'user', content: [{ type: 'text', text: userText }] }],
+    system,
+    maxTokens,
+    signal: controller.signal,
+  }
+  if (selection.reasoningEffort) options.reasoningEffort = selection.reasoningEffort
+
+  const t0 = Date.now()
+  let firstTokenAt = null
+  let firstSpeakAt = null
+  let readDoneAt = null
+  let full = ''
+  let buffer = ''
+  let spokenPieces = 0
+  let interrupted = false
+  let finishKind = ''
+  let errorText = ''
+
+  // 读流和播报解耦：主循环只负责不断从 LLM 收 delta、切句、入队；
+  // speaker 在后台逐句 await 上一句播完再起下一句。播放期间 token 照常被读。
+  const speechQueue = []
+  let speechDone = false
+  const speaker = (async () => {
+    while (true) {
+      if (interrupted) return
+      if (speechQueue.length === 0) {
+        if (speechDone) return
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        continue
+      }
+      const piece = String(speechQueue.shift() || '').trim()
+      if (!piece) continue
+      if (firstSpeakAt === null) firstSpeakAt = Date.now()
+      spokenPieces += 1
+      if (!speak) continue
+      const code = await runSpeechProsody({ text: piece, wait: true, volume: settings.volume })
+      if (code !== 0) {
+        interrupted = true
+        speechQueue.length = 0
+        try { controller.abort() } catch { /* */ }
+        return
+      }
+    }
+  })()
+  const enqueue = (piece) => {
+    const text = String(piece || '').trim()
+    if (text) speechQueue.push(text)
+  }
+
+  let iter
+  try {
+    iter = await llm.stream(options)[Symbol.asyncIterator]()
+    while (!interrupted) {
+      const { value: chunk, done } = await iter.next()
+      if (done) break
+      if (!chunk) continue
+      if (chunk.type === 'text-delta' && chunk.text) {
+        if (firstTokenAt === null) firstTokenAt = Date.now()
+        full += chunk.text
+        buffer += chunk.text
+        while (true) {
+          const next = takeSpeakablePiece(buffer)
+          if (!next) break
+          buffer = next.rest
+          if (next.piece) enqueue(next.piece)
+        }
+      } else if (chunk.type === 'finish') {
+        finishKind = chunk.reason?.kind || ''
+        if (finishKind === 'error' || finishKind === 'aborted') {
+          errorText = chunk.reason?.failure?.message || finishKind
+        }
+      }
+    }
+    if (!interrupted && buffer.trim()) enqueue(buffer.trim())
+    readDoneAt = Date.now()
+  } catch (error) {
+    if (!interrupted) errorText = error?.message || String(error)
+  } finally {
+    speechDone = true
+    try { await iter?.return?.() } catch { /* iterator may already be closed */ }
+    if (interrupted) {
+      try { controller.abort() } catch { /* already aborted */ }
+    }
+    await speaker
+  }
+
+  return {
+    ok: !errorText && !interrupted,
+    heard: userText,
+    reply: full.trim(),
+    spokenPieces,
+    interrupted,
+    finishKind,
+    error: interrupted ? null : (errorText || null),
+    timings: {
+      totalMs: Date.now() - t0,
+      firstTokenMs: firstTokenAt === null ? null : firstTokenAt - t0,
+      firstTtsCallMs: firstSpeakAt === null ? null : firstSpeakAt - t0,
+      readDoneMs: readDoneAt === null ? null : readDoneAt - t0,
+    },
+    model: `${provider}/${model}`,
+  }
+}
+
+/** LLM 出错/空回复时的口头兜底（不放任用户只看到一行 JSON 干等）。 */
+async function speakVoiceErrorFallback() {
+  try {
+    await runSpeechProsody({ text: '我这边卡了一下，你再说一遍好吗？', wait: false, volume: settings.volume })
+  } catch { /* 连 TTS 也坏了就没办法了 */ }
+}
+
 function textTool({ name, description, parameters, execute }) {
   return {
     name,
@@ -794,6 +1170,15 @@ export const inject = ['tools']
 export function apply(ctx) {
   // 插件卸下时收掉侧车，别留孤儿进程
   ctx.effect(() => () => {
+    stopLiveWatcher()
+    if (prosodyProc && prosodyProc.exitCode === null) {
+      try { prosodyProc.stdin.write('{"action":"quit"}\n') } catch { /* 已经退了 */ }
+      const dying = prosodyProc
+      setTimeout(() => { try { dying.kill() } catch { /* 已经退了 */ } }, 800)
+    }
+    prosodyProc = null
+    prosodyReady = null
+    failProsodyQueue('插件已卸载')
     if (sidecar && sidecar.exitCode === null) {
       try { sidecar.kill() } catch { /* 已经退了 */ }
     }
@@ -813,17 +1198,13 @@ export function apply(ctx) {
         }
         try {
           if (req.method === 'GET') {
-            const voices = await listVoices()
             const health = await sidecarHealth(800)
             // 侧车没起就顺手拉一把（不阻塞本次响应），下次刷新面板就有设备列表了
             if (!health?.ok) ensureSidecar().catch(() => {})
             const devices = health?.ok ? await listDevices() : (devicesCache.data ?? null)
-            const edgeVoices = health?.ok ? await listEdgeVoices() : edgeVoicesCache.list
             return send(200, {
               ok: true,
               settings: { ...settings },
-              voices,
-              edgeVoices,
               devices,
               speaking: current !== null,
               monitoring: Boolean(devices?.monitoring),
@@ -906,18 +1287,12 @@ export function apply(ctx) {
           }
           if (action === 'preview') {
             const text = String(body.text ?? '你好，这是试听。我是溯。').slice(0, 200)
-            if (settings.engine === 'edge') {
-              // 和桌宠一样：合成交给宿主，播放交给浏览器——音量即时生效，不用重新合成
-              try {
-                const buffer = await synthEdge({ text })
-                return send(200, { ok: true, audio: buffer.toString('base64'), mime: 'audio/mpeg' })
-              } catch (error) {
-                await runSpeech({ text }) // 降级到系统语音，至少不哑
-                return send(200, { ok: true, fallback: true, reason: String(error?.message ?? error) })
-              }
-            }
-            await runSpeech({ text })
-            return send(200, { ok: true })
+            try {
+              appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+                `${new Date().toISOString()} preview engine=prosody textLen=${text.length}\n`)
+            } catch { /* log only */ }
+            const code = await runSpeechProsody({ text, wait: true })
+            return send(200, { ok: code === 0, error: code === 0 ? null : lastProsodyError })
           }
           if (action === 'web-start') {
             await webStart()
@@ -961,17 +1336,13 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'voice_speak',
-    description: 'Speak a line out loud. Two engines: "sapi" is the offline Windows voice, "edge" is the online neural voice (softer; four Chinese voices kept: Xiaoxiao, Xiaoyi, Yunxia, Yunyang). Defaults to the panel setting. Returns immediately unless wait=true; a new call interrupts the previous sentence. Needs network only for edge.',
+    description: '声音 · 溯之音（嘴/表达，不是第六识）：本地 FS2 声学模型 + AISHELL 语气小模型 + ONNX 声码器，CPU 常驻。首次启动约10秒，热态一句约2秒；wait=false 立即返回，新调用打断上一句。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         text: { type: 'string', description: 'What to say. Plain text; punctuation drives pauses.' },
-        engine: { type: 'string', enum: ['sapi', 'edge'], description: 'sapi = offline system voice; edge = online neural voice (softer, many Chinese voices). Defaults to the panel setting.' },
-        rate: { type: 'number', description: 'Speaking rate, -10 (slowest) to 10 (fastest). Defaults to the panel setting.' },
         volume: { type: 'number', description: 'Loudness 0-100. Defaults to the panel setting.' },
-        pitch: { type: 'number', description: 'Pitch shift -50..50 (percent). Defaults to the panel setting.' },
-        voice: { type: 'string', description: 'Voice name: a SAPI name like "Microsoft Kangkang", or an edge name like "zh-CN-XiaoxiaoNeural". Defaults to the panel setting for the chosen engine.' },
         wait: { type: 'boolean', description: 'Wait until the sentence finishes before returning. Default false.' },
       },
       required: ['text'],
@@ -980,24 +1351,18 @@ export function apply(ctx) {
       const text = String(args?.text ?? '').trim()
       if (!text) throw new Error('text 不能为空')
       if (text.length > MAX_CHARS) throw new Error(`一次最多 ${MAX_CHARS} 字，这段是 ${text.length} 字`)
-      const rate = args?.rate === undefined ? settings.rate : Math.max(-10, Math.min(10, Number(args.rate) || 0))
       const volume = args?.volume === undefined ? settings.volume : Math.max(0, Math.min(100, Number(args.volume)))
-      const pitch = args?.pitch === undefined ? settings.pitch : Math.max(-50, Math.min(50, Number(args.pitch)))
       const wait = args?.wait === true
-      const engine = args?.engine === 'sapi' || args?.engine === 'edge' ? args.engine : settings.engine
-      const voice = args?.voice === undefined
-        ? (engine === 'edge' ? (settings.edgeVoice || 'zh-CN-XiaoxiaoNeural') : settings.voice)
-        : String(args.voice).trim()
-      const code = await speakByEngine({ text, engine, rate, voice, volume, pitch, wait })
+      const code = await runSpeechProsody({ text, volume, wait })
       if (!wait) return `开始朗读（${text.length} 字）`
-      if (code !== 0) return `朗读进程异常退出（code=${code}）`
+      if (code !== 0) return `朗读失败（code=${code}）${lastProsodyError ? `：${lastProsodyError}` : ''}`
       return `朗读完成（${text.length} 字）`
     },
   }))
 
   ctx.tools.register(textTool({
     name: 'senses_read',
-    description: 'Look at the screen WITHOUT taking a screenshot: runs the Windows built-in OCR engine on a window, the desktop, an image file, or the clipboard, and returns the text plus per-line boxes in normalized 0-1 coordinates. Costs tens of tokens instead of image tokens, so prefer it over screenshots whenever the question is "what does it say". Call senses_windows first if you do not know the window id.',
+    description: '眼识 · 读字（不塞图）：Windows 本地 OCR 读 screen / window:<hwnd> / file:<path> / clipboard，返回全文 + 归一化行框，几十 token 而不是图片 token。不知道 hwnd 先 senses_windows。默认 2x 灰度；小字可 scale=3；consensus=true 会换一个尺度再读一遍，返回 0–1 的 agreement（不达标时附另一遍读法，约2倍耗时）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1008,25 +1373,31 @@ export function apply(ctx) {
           description: 'Optional crop inside the source, normalized 0-1 relative to it.',
           properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } },
         },
-        scale: { type: 'number', description: 'Upscale factor before OCR, 1-3. Use 2 for small UI text. Default 1.' },
+        scale: { type: 'number', description: 'Upscale factor before OCR, 1-3. Default 2 (grayscale); use 3 for small UI text.' },
+        consensus: { type: 'boolean', description: 'Optional: run a second OCR pass at another scale and report agreement (0-1). Costs about 2x time.' },
       },
       required: ['source'],
     },
     async execute(args) {
       const source = String(args?.source ?? 'screen').trim() || 'screen'
-      const data = await eyeCall('/read', { source, region: args?.region, unit: 'norm', scale: args?.scale })
+      const data = await eyeCall('/read', { source, region: args?.region, unit: 'norm', scale: args?.scale ?? 2, consensus: args?.consensus === true })
       const size = Array.isArray(data.size) ? `${data.size[0]}x${data.size[1]}` : '?'
       const ms = data?.ms?.total ?? '?'
       const body = String(data.text ?? '').trim()
-      if (!body) return `（${data.source_name} ${size}：没读到文字，${ms}ms）`
-      const head = `（${data.source_name} ${size}，${data.chars} 字，${ms}ms）`
-      return `${head}\n${body}`
+      const cons = data.consensus
+      const consText = cons ? `，两遍一致度 ${Math.round(cons.similarity * 100)}%` : ''
+      const altNote = cons && cons.similarity < 0.9
+        ? `\n（两遍读法不一致；另一遍：${String(cons.alt_text ?? '').trim().slice(0, 500)}）`
+        : ''
+      if (!body) return `（${data.source_name} ${size}：没读到文字，${ms}ms${consText}）${altNote}`
+      const head = `（${data.source_name} ${size}，${data.chars} 字，${ms}ms${consText}）`
+      return `${head}\n${body}${altNote}`
     },
   }))
 
   ctx.tools.register(textTool({
     name: 'senses_state',
-    description: 'Sample the pixels of a screen region and return numbers instead of words: average colour, brightness, contrast and the dominant colours. Cheapest way to answer "is it red / how full is the bar / did it change" — a few tokens per call. Not for reading text; use senses_read for that.',
+    description: '眼识 · 像素采样：不读字，直接报数字——平均色、亮度（min/mean/max/σ）、对比、主色占比、耗时；可给 region 和 points（[{x,y}] 归一化采样点，返回各自 hex）。最便宜，适合「红了没 / 进度条多满 / 这块亮不亮」。读字用 senses_read。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1037,24 +1408,47 @@ export function apply(ctx) {
           description: 'Crop to sample, normalized 0-1 relative to the source.',
           properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } },
         },
+        points: {
+          type: 'array',
+          description: 'Optional sample points, normalized inside the (cropped) source: [{x,y}]. Each returns its hex color.',
+          items: {
+            type: 'object',
+            properties: { x: { type: 'number' }, y: { type: 'number' } },
+          },
+        },
       },
       required: ['source'],
     },
     async execute(args) {
       const source = String(args?.source ?? 'screen').trim() || 'screen'
-      const data = await eyeCall('/state', { source, region: args?.region, unit: 'norm' })
+      const data = await eyeCall('/state', { source, region: args?.region, unit: 'norm', points: args?.points })
       const parts = []
       if (data.mean) parts.push(`平均 ${data.mean}`)
-      if (data.luma != null) parts.push(`亮度 ${data.luma}`)
+      if (data.luma && typeof data.luma === 'object') {
+        const l = data.luma
+        const spread = l.std != null ? `，σ${l.std}` : ''
+        parts.push(`亮度 ${l.mean ?? '?'}（${l.min ?? '?'}–${l.max ?? '?'}${spread}）`)
+      }
       if (data.contrast != null) parts.push(`对比 ${data.contrast}`)
-      if (Array.isArray(data.colors)) parts.push(`主色 ${data.colors.slice(0, 3).join(' / ')}`)
-      return `（${data.source_name ?? source}）${parts.join('，') || JSON.stringify(data).slice(0, 200)}`
+      if (Array.isArray(data.colors)) {
+        const colors = data.colors.slice(0, 3).map((c) => {
+          if (typeof c === 'string') return c
+          const share = c?.share != null ? ` ${Math.round(Number(c.share) * 100)}%` : ''
+          return `${c?.hex ?? '?'}${share}`
+        })
+        if (colors.length) parts.push(`主色 ${colors.join(' / ')}`)
+      }
+      if (Array.isArray(data.points) && data.points.length) {
+        parts.push(`点 ${data.points.map((p) => `(${p.x},${p.y})=${p.hex}`).join('；')}`)
+      }
+      const took = data.ms != null ? `，${data.ms}ms` : ''
+      return `（${data.source_name ?? source}${took}）${parts.join('，') || JSON.stringify(data).slice(0, 200)}`
     },
   }))
 
   ctx.tools.register(textTool({
     name: 'senses_capture',
-    description: 'Take an actual screenshot of a window or region and save it to disk, returning the file path. This is the expensive fallback: the image costs many tokens if you then read it. Use senses_read / senses_state first; use this only when you need a picture (layout, colours, "how does it look").',
+    description: '眼识 · 截屏兜底：抓 window / screen / file / clipboard 的实际画面，存到磁盘并返回路径（看布局、颜色、也许只有图能答的问题）。读图很贵：先试 senses_read / senses_state；真需要图才用这个，再对路径 read_image。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1077,7 +1471,7 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'senses_windows',
-    description: 'List visible top-level windows with id, title, size and position. Use it to find the "window:<hwnd>" id that senses_read / senses_state / senses_capture need. Pass q to filter by title fragment.',
+    description: '眼识 · 窗口列表：列可见顶层窗口的 hwnd、标题、位置尺寸、进程、是否 foreground；用 q 按标题片段过滤。拿 "window:<hwnd>" 给 senses_read / senses_state / senses_capture / hands_act 用。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1151,12 +1545,12 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'hands_act',
-    description: 'Act on the desktop: click a point, type text, send a key combination, or focus a window. Coordinates are screen pixels; pass `window` (title fragment) plus normalized nx/ny to click inside that window without doing the arithmetic yourself. Typing goes through the clipboard, so Chinese never garbles. It does not read the screen — pair it with senses_read / senses_windows.',
+    description: '身识 · hands_act（手和脚都归这里）：最底层兜底——Windows SendInput 合成键鼠。支持 click / rightclick / drag / scroll / move / type / key / focus；鼠标移动带缓动贝塞尔轨迹。坐标可绝对 x,y，或 window 标题 + nx/ny 归一化（避免自己算）；type 走剪贴板中文稳。它不读屏，先配 senses_read / senses_windows。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['click', 'type', 'key', 'focus'], description: 'click a point; type text; send a key combo; focus a window.' },
+        action: { type: 'string', enum: ['click', 'rightclick', 'type', 'key', 'focus', 'scroll', 'drag', 'move'], description: 'click/rightclick a point; drag from x,y to toX,toY; scroll by delta notches; move the cursor; type text; send a key combo; focus a window.' },
         window: { type: 'string', description: 'Title fragment of the target window. For click it is used to compute nx/ny into screen pixels; for focus it is the window to bring forward.' },
         nx: { type: 'number', description: 'Normalized x inside the window (0-1), as returned by eye reading.' },
         ny: { type: 'number', description: 'Normalized y inside the window (0-1).' },
@@ -1165,40 +1559,75 @@ export function apply(ctx) {
         text: { type: 'string', description: 'For action=type.' },
         key: { type: 'string', description: 'For action=key, e.g. "ctrl+s", "alt+F4", "enter".' },
         double: { type: 'boolean', description: 'Double click. Default false.' },
+        toX: { type: 'integer', description: 'For action=drag: absolute target screen x.' },
+        toY: { type: 'integer', description: 'For action=drag: absolute target screen y.' },
+        toNx: { type: 'number', description: 'For action=drag with window: normalized target x (0-1).' },
+        toNy: { type: 'number', description: 'For action=drag with window: normalized target y (0-1).' },
+        delta: { type: 'integer', description: 'For action=scroll: wheel notches, positive=up, negative=down.' },
       },
       required: ['action'],
     },
     async execute(args) {
       const action = String(args?.action ?? '').trim()
       let hwnd = null
+      let windowInfo = null
       if (args?.window) {
         const data = await eyeCall('/windows', { q: String(args.window) })
         const hit = (Array.isArray(data.windows) ? data.windows : [])[0]
         if (!hit) return `没找到窗口「${args.window}」`
+        windowInfo = hit
         hwnd = hit.hwnd
       }
+      if (action === 'focus' && !hwnd) return 'focus 要给 window 指定要提到的窗口'
+      if (action === 'type' && !args?.text) return 'type 要给 text'
+      if (action === 'key' && !args?.key) return 'key 要给 key（如 ctrl+s）'
       let x = args?.x
       let y = args?.y
-      if (action === 'click' && hwnd && args?.nx != null && args?.ny != null) {
-        const data = await eyeCall('/windows', { q: String(args.window) })
-        const w = (Array.isArray(data.windows) ? data.windows : [])[0]
-        if (!w || !w.w) return '拿不到窗口尺寸'
-        x = Math.round(w.x + Number(args.nx) * w.w)
-        y = Math.round(w.y + Number(args.ny) * w.h)
+      let toX = args?.toX
+      let toY = args?.toY
+      const needXY = action === 'click' || action === 'rightclick' || action === 'drag' || action === 'move'
+      if ((needXY || action === 'scroll') && windowInfo && args?.nx != null && args?.ny != null) {
+        if (!windowInfo.w) return '拿不到窗口尺寸'
+        x = Math.round(windowInfo.x + Number(args.nx) * windowInfo.w)
+        y = Math.round(windowInfo.y + Number(args.ny) * windowInfo.h)
       }
+      if (needXY && (x == null || y == null)) return `${action} 要给 x/y，或 window + nx/ny`
+      if (windowInfo && args?.toNx != null && args?.toNy != null) {
+        if (!windowInfo.w) return '拿不到窗口尺寸'
+        toX = Math.round(windowInfo.x + Number(args.toNx) * windowInfo.w)
+        toY = Math.round(windowInfo.y + Number(args.toNy) * windowInfo.h)
+      }
+      if (action === 'drag' && (toX == null || toY == null)) return 'drag 还要给 toX/toY（或 window + toNx/toNy）'
+      if (action === 'scroll' && args?.delta == null) return 'scroll 要给 delta（格数，正=上滚）'
       const argv = [HANDS_SCRIPT, action]
       if (hwnd) argv.push('--hwnd', String(hwnd))
       if (x != null && y != null) argv.push('--x', String(Math.round(x)), '--y', String(Math.round(y)))
+      if (toX != null) argv.push('--to-x', String(Math.round(toX)))
+      if (toY != null) argv.push('--to-y', String(Math.round(toY)))
+      if (args?.delta != null) argv.push('--delta', String(Math.round(Number(args.delta))))
       if (args?.text) argv.push('--text', String(args.text))
       if (args?.key) argv.push('--key', String(args.key))
       if (args?.double === true) argv.push('--double')
-      const code = await new Promise((resolve) => {
-        const child = spawn(pythonPath(), argv, { stdio: 'ignore', windowsHide: true })
-        child.once('error', () => resolve(-1))
-        child.once('exit', (value) => resolve(value ?? -1))
+      const run = await new Promise((resolve) => {
+        const child = spawn(pythonPath(), argv, {
+          stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        })
+        let stderr = ''
+        child.stderr?.on('data', (d) => { stderr += String(d) })
+        child.stdout?.on('data', () => {})
+        child.once('error', (error) => resolve({ code: -1, stderr: String(error) }))
+        child.once('exit', (value) => resolve({ code: value ?? -1, stderr }))
       })
-      if (code !== 0) return `手没动成（退出码 ${code}）`
-      if (action === 'click') return `点了 (${x},${y})${args?.double ? '，双击' : ''}`
+      if (run.code !== 0) {
+        const detail = run.stderr.trim().split('\n').slice(-2).join(' / ').slice(0, 400)
+        return `手没动成（退出码 ${run.code}）${detail ? '：' + detail : ''}`
+      }
+      if (action === 'click') return `点了 (${x},${y})${args?.double ? '，双击' : ''}（带鼠标轨迹）`
+      if (action === 'rightclick') return `右键了 (${x},${y})（带鼠标轨迹）`
+      if (action === 'scroll') return `滚了 ${args.delta} 格（正=上）`
+      if (action === 'drag') return `从 (${x},${y}) 拖到 (${toX},${toY})（带轨迹）`
+      if (action === 'move') return `鼠标移到 (${x},${y})（带轨迹）`
       if (action === 'type') return `输入了 ${String(args?.text ?? '').length} 个字`
       if (action === 'key') return `按了 ${args?.key}`
       return `已把「${args?.window ?? ''}」提到前面`
@@ -1207,10 +1636,7 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'senses_find',
-    description: 'Find a piece of text on screen and return where it is, so you can click it: OCRs a window or '
-      + 'region, matches the text (spaces ignored) and reports the line box in normalized 0-1 coordinates of '
-      + 'that source. Like senses_read it costs tens of tokens, not image tokens. Use it for buttons and labels '
-      + 'whose position you do not know; pair it with hands_act to click.',
+    description: '眼识 · 找字定位：在 window/screen/file 里 OCR（默认 2x 灰度）找一段文字（忽略空格），返回命中行的归一化中心/框，可直接喂给 hands_act 的 window+nx/ny。不知道按钮在哪就用它，比截图便宜。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1238,7 +1664,7 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'senses_watch',
-    description: 'Keep an eye on a screen source in the background: a resident loop grabs frames a few times a second, compares them, and remembers only what changed. Then each poll returns "did anything change, and what does the changed patch now say" — a few dozen tokens per poll instead of image tokens. This is how to wait for something on screen without staring at it: start, do other work, poll, stop when done. Nothing is recorded while nobody polls; it is not a logger.',
+    description: '眼识 · 盯变化：start 后后台按 fps 抓屏，帧差只在变了的块上 OCR；poll 告诉「变了没、变了的地方现在写着什么」，几十 token/次。适合等待屏幕某处变化，不用一直截图瞪着眼。seconds 到点自动停；无人 poll 不记录，不是录屏器。start/poll/stop。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1278,7 +1704,7 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'senses_listen',
-    description: 'Listen through the default microphone for a few seconds and return what was said as text. Primary engine is a local SenseVoice model (offline, no API); if the sidecar is unavailable it falls back to the Windows built-in Chinese recognizer. The call blocks for the whole listening window, so keep it short (4-10 seconds) and tell the user to speak before calling. Silence returns an empty transcript; near-silence is filtered before recognition because the model hallucinates words on pure silence. Quote the transcript as what was heard, not as established fact.',
+    description: '耳识 · 听一段：从默认麦克风（source=mic）或系统环回（source=system）听 seconds 秒并转文字。本地 SenseVoice，离线；侧车不可用时退 Windows 中文识别器。调用会阻塞整个窗口（4-10 秒），先说一句再调；静音返回空（近静音会过滤，模型在纯静音上会胡编）。这是短听写，要一直常听请用 voice_live。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1313,12 +1739,247 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'voice_stop',
-    description: 'Interrupt the sentence currently being spoken, if any.',
+    description: '声音 · 打断当前这句朗读。',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     async execute() {
       const was = current !== null
       killCurrent()
       return was ? '已停。' : '本来就没在说话。'
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'voice_live',
+    description: '耳识 · 实时耳朵：start 常听（source 默认 mic，system 听电脑声音）；侧车 VAD 判开口/说完，约每 0.3 秒刷 partial，说完给 final；你插话约 0.44 秒停我当前朗读，外放自回声用相似度门控忽略。每次 speech_start 自动记 voice_anchor（截图+前台窗口+OCR）。poll 看新事件/半截，stop 收耳。先 start，不要和 senses_listen 同时开。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['start', 'poll', 'stop'], description: 'start 开始常听；poll 看新事件/半截；stop 停止。' },
+        since: { type: 'integer', description: 'poll 用：从这个事件序号之后看。一般不用填。' },
+        source: { type: 'string', enum: ['mic', 'system'], description: 'start 用：mic=用户说话（默认）；system=听电脑正在放的声音（测试/监听见）。' },
+        waitMs: { type: 'integer', description: 'poll 用：最多等这么多毫秒，等到一条新的 final（说完）或超时才返回。0=立即返回。' },
+      },
+      required: ['action'],
+    },
+    async execute(args) {
+      const action = String(args?.action ?? '').trim()
+      if (action === 'start') {
+        const health = await ensureSidecar()
+        if (!health?.ok) throw new Error('语音侧车没就绪：' + (health?.loadError || '启动失败'))
+        const data = await liveRequest('/live/start', {
+          method: 'POST',
+          body: {
+            silenceMs: Math.min(settings.silenceMs, 700),
+            minSpeechMs: Math.min(120, settings.minSpeechMs),
+            partialIntervalMs: 300,
+            maxSeconds: 300,
+            gain: settings.gain,
+            inputDevice: settings.inputDevice,
+            source: args?.source === 'system' ? 'system' : 'mic',
+          },
+          timeoutMs: 5000,
+        })
+        liveUiSeq = 0
+        recentSpoken.length = 0
+        startLiveWatcher(0)
+        return '实时耳朵开了（最多听 300 秒；不说话不会超时，开口自动判说完）。我在说话时你一开口，我会立刻停。\n' + summarizeLiveSnapshot(data)
+      }
+      if (action === 'stop') {
+        let data = null
+        try {
+          data = await liveRequest('/live/stop', { method: 'POST', body: {}, timeoutMs: 5000 })
+        } catch { /* 侧车可能已经掉了 */ }
+        stopLiveWatcher()
+        const last = data?.finalText ? ` 最后一句：${data.finalText}` : ''
+        return `实时耳朵关了。${last}`
+      }
+      if (action === 'poll') {
+        const since = Number.isFinite(Number(args?.since)) ? Math.max(0, Number(args.since)) : liveUiSeq
+        const waitMs = Math.max(0, Math.min(60000, Number(args?.waitMs) || 0))
+        let data = await liveRequest(`/live?since=${since}`)
+        const deadline = Date.now() + waitMs
+        while (waitMs > 0 && Date.now() < deadline && data.active
+          && !(Array.isArray(data.events) && data.events.some((e) => e.type === 'final'))) {
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          data = await liveRequest(`/live?since=${since}`)
+        }
+        liveUiSeq = Math.max(liveUiSeq, Number(data.seq) || 0)
+        if (data.active && !livePollTimer) startLiveWatcher(data.seq)
+        return summarizeLiveSnapshot(data)
+      }
+      throw new Error(`未知 action：${action}`)
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'voice_chat',
+    description: '语音对话 · 单轮：给 text 直接用默认 LLM 生成回复；不给 text 就等当前 voice_live 的下一条 final 当用户的话。按句流式取 delta，一句齐就交 TTS 开念（边生成边念），读流和播放并发；用户开口触发 barge-in 会停 TTS 并 abort LLM。LLM 出错或空回复有口头兜底。返回 JSON，不写入主会话。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string', description: '用户的话。省略则等 voice_live 的 final。' },
+        waitMs: { type: 'integer', description: '等 voice_live final 的最长毫秒，默认 60000。' },
+        maxTokens: { type: 'integer', description: '回复上限，默认 120。' },
+        speak: { type: 'boolean', description: '是否念出来，默认 true。false 只做 LLM 测试。' },
+        model: { type: 'string', description: '可选：临时覆盖默认模型（一般不用填；测试对比用）。' },
+      },
+    },
+    async execute(args) {
+      let heard = String(args?.text ?? '').trim()
+      if (!heard) {
+        const fin = await waitForNextLiveFinal(args?.waitMs ?? 60000)
+        heard = String(fin.text ?? '').trim()
+        if (!heard) throw new Error('voice_live 的 final 是空的')
+      }
+      let result
+      try {
+        result = await voiceChatReply(ctx, heard, {
+          maxTokens: args?.maxTokens,
+          speak: args?.speak !== false,
+          model: args?.model,
+        })
+      } catch (error) {
+        if (args?.speak !== false) await speakVoiceErrorFallback()
+        throw error
+      }
+      if (args?.speak !== false && !result.interrupted && (!result.ok || !String(result.reply || '').trim())) {
+        await speakVoiceErrorFallback()
+      }
+      return JSON.stringify(result, null, 2)
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'voice_conversation',
+    description: '语音对话 · 多轮：voice_live 开着时，每轮等 final → LLM 流式回 → 逐句 TTS → 再等下一句；带最近 4 轮上下文。turns 默认3、timeoutSec 默认120、maxTokens 默认120。说「停/停下/别说了/结束」提前收；默认结束后自动关耳（closeAfter=false 可保留）。会阻塞到轮数或时限。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        turns: { type: 'integer', description: '最多自动回几轮，1-10，默认3。' },
+        timeoutSec: { type: 'integer', description: '总时限秒，10-600，默认120。' },
+        maxTokens: { type: 'integer', description: '每轮回复上限，默认120。' },
+        closeAfter: { type: 'boolean', description: '结束后自动 voice_live stop（默认 true）；还想接着听就传 false。' },
+      },
+    },
+    async execute(args) {
+      const maxTurns = Math.max(1, Math.min(10, Number(args?.turns) || 3))
+      const timeoutSec = Math.max(10, Math.min(600, Number(args?.timeoutSec) || 120))
+      const maxTokens = Math.max(16, Math.min(400, Number(args?.maxTokens) || 120))
+      const deadline = Date.now() + timeoutSec * 1000
+      const initial = await liveRequest('/live?since=0')
+      if (!initial.active) throw new Error('先用 voice_live action=start 把耳朵打开（source=mic）')
+      if (!livePollTimer) startLiveWatcher(Number(initial.seq) || 0)
+      const results = []
+      const history = []
+      let stopReason = 'turns'
+      let attempts = 0
+      while (results.filter((r) => r.replied).length < maxTurns) {
+        attempts += 1
+        if (attempts > maxTurns * 3 + 2) { stopReason = 'too-many-empty'; break }
+        const remain = deadline - Date.now()
+        if (remain <= 0) { stopReason = 'timeout'; break }
+        let fin
+        try {
+          fin = await waitForNextLiveFinal(Math.min(60000, remain))
+        } catch (error) {
+          stopReason = /没等到/.test(String(error?.message || error)) ? 'timeout' : 'error'
+          results.push({ error: String(error?.message || error) })
+          break
+        }
+        const heard = String(fin.text || '').trim()
+        if (!heard) continue
+        if (/^(停|停下|停一下|别说了|不要说了|结束|不聊了|拜拜|再见)[。！？!?.~～]*$/u.test(heard)) {
+          stopReason = 'stop-word'
+          results.push({ heard, stopped: true })
+          break
+        }
+        const historyText = history.slice(-4).map((h) => `用户：${h.heard}\n溯：${h.reply}`).join('\n')
+        let r
+        try {
+          r = await voiceChatReply(ctx, heard, { maxTokens, historyText })
+        } catch (error) {
+          results.push({ heard, error: String(error?.message || error) })
+          stopReason = 'error'
+          await speakVoiceErrorFallback()
+          break
+        }
+        results.push({
+          heard,
+          reply: r.reply,
+          replied: true,
+          interrupted: r.interrupted,
+          spokenPieces: r.spokenPieces,
+          timings: r.timings,
+          error: r.error,
+        })
+        history.push({ heard, reply: r.reply })
+        if (r.error || !String(r.reply || '').trim()) {
+          stopReason = 'error'
+          await speakVoiceErrorFallback()
+          break
+        }
+      }
+      const stats = results.filter((r) => r.replied)
+      let liveClosed = false
+      if (args?.closeAfter !== false) {
+        try {
+          await liveRequest('/live/stop', { method: 'POST', body: {}, timeoutMs: 5000 })
+          stopLiveWatcher()
+          liveClosed = true
+        } catch { /* 侧车可能已经停了 */ }
+      }
+      return JSON.stringify({
+        ok: stopReason === 'turns' || stopReason === 'timeout' || stopReason === 'stop-word',
+        stopReason,
+        turnsReplied: stats.length,
+        liveClosed,
+        results,
+      }, null, 2)
+    },
+  }))
+
+  ctx.tools.register(textTool({
+    name: 'voice_anchor',
+    description: '眼识×耳识 · 听声看人锚点：voice_live 每次 speech_start 会异步抓全屏 + 记前台窗口 + OCR，final 回来把「听到了什么」贴上同一 turn（最多8条）。用 action=last（默认）/list/clear；要看画面就对返回的截图路径用 read_image。这是一帧证据，不自动认脸。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['last', 'list', 'clear'], description: 'last（默认）：最新一条完整内容；list：最近几条摘要；clear：清空。' },
+        full: { type: 'boolean', description: 'last 时是否带 OCR 全文，默认 true；只要摘要可传 false。' },
+      },
+    },
+    async execute(args) {
+      const action = String(args?.action ?? 'last')
+      if (action === 'clear') {
+        voiceAnchors = []
+        return '语音锚点已清空。'
+      }
+      if (!voiceAnchors.length) return '还没有语音锚点。先 voice_live start 并说一句话。'
+      if (action === 'list') {
+        return voiceAnchors.map((a) => {
+          const when = new Date(a.at).toLocaleTimeString('zh-CN', { hour12: false })
+          const fg = a.foreground ? `${a.foreground.title}（${a.foreground.process}）` : '?'
+          return `#${a.id} ${when} turn=${a.turnId ?? '?'} 听到=${JSON.stringify((a.text || '').slice(0, 60))} 前台=${fg}`
+        }).join('\n')
+      }
+      if (action !== 'last') throw new Error(`未知 voice_anchor action：${action}`)
+      const a = voiceAnchors[0]
+      const fg = a.foreground
+        ? `[${a.foreground.hwnd}] 「${a.foreground.title}」 · ${a.foreground.process} · ${a.foreground.w}×${a.foreground.h} @${a.foreground.x},${a.foreground.y}`
+        : '（没拿到前台窗口）'
+      const lines = [
+        `语音锚点 #${a.id} · ${new Date(a.at).toLocaleString('zh-CN', { hour12: false })} · turn ${a.turnId ?? '?'}`,
+        `听到：${a.text || '（final 没到 / 没有文字）'}`,
+        `前台窗口：${fg}`,
+        `截图：${a.screen || '（没抓成）'}${a.size ? `（${a.size[0]}x${a.size[1]}）` : ''}`,
+      ]
+      if (a.hints?.length) lines.push(`画面里的说话线索：${a.hints.join(' | ')}`)
+      if (args?.full !== false && a.ocrText) lines.push(`屏幕 OCR（截到 1600 字）：\n${a.ocrText}`)
+      return lines.join('\n')
     },
   }))
 }

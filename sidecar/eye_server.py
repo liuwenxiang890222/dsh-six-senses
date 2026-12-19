@@ -11,6 +11,7 @@
 """
 import asyncio
 import ctypes
+import difflib
 import json
 import os
 import re
@@ -39,8 +40,7 @@ import win32ui
 import win32con
 import win32api
 import win32process
-import win32clipboard
-from PIL import Image, ImageGrab
+from PIL import Image, ImageGrab, ImageStat
 
 _OCR = {'engine': None, 'error': None, 'langs': None}
 
@@ -91,6 +91,10 @@ def list_windows(query=''):
     """可见的顶层窗口。标题匹配用不区分大小写的子串。"""
     q = (query or '').strip().lower()
     out = []
+    try:
+        foreground = win32gui.GetForegroundWindow()
+    except Exception:  # noqa: BLE001
+        foreground = 0
 
     def cb(hwnd, _):
         try:
@@ -124,6 +128,7 @@ def list_windows(query=''):
                 'x': rect[0], 'y': rect[1],
                 'w': rect[2] - rect[0], 'h': rect[3] - rect[1],
                 'minimized': bool(win32gui.IsIconic(hwnd)),
+                'foreground': hwnd == foreground,
                 'pid': pid,
                 'process': _process_name(pid),
             })
@@ -291,16 +296,16 @@ def crop_region(img, region, unit='norm'):
     w = float(region.get('w', 1))
     h = float(region.get('h', 1))
     if unit == 'px':
-        px, py, pw, ph = int(x), int(y), int(w), int(h)
+        x1, y1 = int(x), int(y)
+        x2, y2 = x1 + int(w), y1 + int(h)
     else:
-        px = int(round(x * img.width))
-        py = int(round(y * img.height))
-        pw = int(round(w * img.width))
-        ph = int(round(h * img.height))
-    px = max(0, min(img.width - 1, px))
-    py = max(0, min(img.height - 1, py))
-    pw = max(1, min(img.width - px, pw))
-    ph = max(1, min(img.height - py, ph))
+        x1, y1 = int(round(x * img.width)), int(round(y * img.height))
+        x2, y2 = x1 + int(round(w * img.width)), y1 + int(round(h * img.height))
+    # 负起点/越界：两侧都夹到画面内，宽度跟着缩，不能只夹起点不改右边界
+    px = max(0, min(img.width - 1, x1))
+    py = max(0, min(img.height - 1, y1))
+    pw = max(1, min(img.width, x2) - px)
+    ph = max(1, min(img.height, y2) - py)
     return img.crop((px, py, px + pw, py + ph)), [px, py, pw, ph]
 
 
@@ -328,6 +333,14 @@ def ocr_image(img):
     engine = ocr_engine()
     if engine is None:
         raise RuntimeError(_OCR['error'] or 'OCR 不可用')
+    # 灰度对文字 OCR 更友好（实测 2x 灰度把「手能打字」读对，2x 彩色读成「手自了字」）。
+    # 另外 Windows OCR 有 max_image_dimension 上限，超过会直接失败；先在 OCR 前压回。
+    if img.mode != 'L':
+        img = img.convert('L')
+    max_side = int(getattr(OcrEngine, 'max_image_dimension', 10000) or 10000)
+    if img.width > max_side or img.height > max_side:
+        ratio = min(max_side / img.width, max_side / img.height)
+        img = img.resize((max(1, int(img.width * ratio)), max(1, int(img.height * ratio))), Image.LANCZOS)
     writer = DataWriter()
     writer.write_bytes(img.convert('RGBA').tobytes())
     ibuf = writer.detach_buffer()
@@ -362,18 +375,36 @@ def read_source(body):
     source = body.get('source', 'screen')
     region = body.get('region')
     unit = body.get('unit', 'norm')
-    scale = float(body.get('scale', 1) or 1)
+    scale = float(body.get('scale', 2) or 1)
     scale = max(1.0, min(3.0, scale))
     t0 = time.perf_counter()
     img, desc, name = resolve_source(source)
     t1 = time.perf_counter()
     crop, rect = crop_region(img, region, unit)
+    base_crop = crop
     if scale != 1.0:
         crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.LANCZOS)
     lines, ocr_took = ocr_image(crop)
-    took = time.perf_counter() - t0
     text = '\n'.join(line['text'] for line in lines)
-    return {
+    consensus = None
+    if body.get('consensus') is True:
+        # Windows OCR 没有置信度：换个缩放再读一遍，用两次文本的相似度当 agreement 信号。
+        alt_scale = 3.0 if abs(scale - 2.0) < 0.01 else 2.0
+        alt = base_crop
+        if alt_scale != 1.0:
+            alt = alt.resize((int(alt.width * alt_scale), int(alt.height * alt_scale)), Image.LANCZOS)
+        alt_lines, _ = ocr_image(alt)
+        alt_text = '\n'.join(line['text'] for line in alt_lines)
+        norm = lambda s: re.sub(r'[\s\W_]+', '', s, flags=re.UNICODE)
+        sim = difflib.SequenceMatcher(None, norm(text), norm(alt_text)).ratio()
+        consensus = {
+            'alt_scale': alt_scale,
+            'similarity': round(sim, 3),
+            'alt_text': alt_text,
+            'alt_chars': len(alt_text),
+        }
+    took = time.perf_counter() - t0
+    result = {
         'ok': True,
         'source': desc,
         'source_name': name,
@@ -386,6 +417,9 @@ def read_source(body):
                'total': round(took * 1000, 1)},
         'scale': scale,
     }
+    if consensus is not None:
+        result['consensus'] = consensus
+    return result
 
 
 def find_source(body):
@@ -413,14 +447,10 @@ def find_source(body):
             break
     # 区域裁过的话，把框换算回来源坐标
     if hit and region:
-        rx, ry, rw, rh = rect[0], rect[1], rect[2], rect[3]
-        full_w, full_h = img.width, img.height
-        if full_w and full_h:
-            ox, oy = rx / full_w, ry / full_h
-            rr = base_w / full_w if full_w else 1
-            rh2 = base_h / full_h if full_h else 1
-            hit['x'], hit['y'] = ox + hit['x'] * rr, oy + hit['y'] * rh2
-            hit['w'], hit['h'] = hit['w'] * rr, hit['h'] * rh2
+        ox, oy = rect[0] / img.width, rect[1] / img.height
+        rr, rh = base_w / img.width, base_h / img.height
+        hit['x'], hit['y'] = ox + hit['x'] * rr, oy + hit['y'] * rh
+        hit['w'], hit['h'] = hit['w'] * rr, hit['h'] * rh
     return {
         'ok': True,
         'found': hit is not None,
@@ -461,15 +491,19 @@ def state_source(body):
     source = body.get('source', 'screen')
     region = body.get('region')
     unit = body.get('unit', 'norm')
+    t0 = time.perf_counter()
     img, desc, name = resolve_source(source)
     crop, rect = crop_region(img, region, unit)
     small = crop.convert('RGB')
-    px = list(small.getdata())
-    n = max(1, len(px))
-    mean = tuple(sum(c[i] for c in px) / n for i in range(3))
-    luma = [0.299 * r + 0.587 * g + 0.114 * b for r, g, b in px]
+    stat = ImageStat.Stat(small)
+    mean = tuple(stat.mean)
+    luma_stat = ImageStat.Stat(small.convert('L'))
+    luma_min, luma_max = luma_stat.extrema[0]
+    luma_mean = luma_stat.mean[0]
+    luma_std = luma_stat.stddev[0]
     colors = {}
-    for c in px[::max(1, len(px) // 4000)]:
+    thumb = small.resize((min(128, small.width), min(128, small.height)), Image.Resampling.NEAREST)
+    for c in thumb.getdata():
         key = (c[0] // 16 * 16, c[1] // 16 * 16, c[2] // 16 * 16)
         colors[key] = colors.get(key, 0) + 1
     top = sorted(colors.items(), key=lambda kv: -kv[1])[:3]
@@ -493,10 +527,12 @@ def state_source(body):
         'rect': rect,
         'size': [crop.width, crop.height],
         'mean': _hex(mean),
-        'luma': {'min': round(min(luma), 1), 'max': round(max(luma), 1),
-                 'mean': round(sum(luma) / n, 1)},
+        'luma': {'min': round(luma_min, 1), 'max': round(luma_max, 1),
+                 'mean': round(luma_mean, 1), 'std': round(luma_std, 1)},
+        'contrast': round(luma_max - luma_min, 1),
         'colors': [{'hex': _hex(k), 'share': round(v / total, 3)} for k, v in top],
         'points': points,
+        'ms': round((time.perf_counter() - t0) * 1000, 1),
     }
 
 
@@ -511,7 +547,7 @@ SIG_MIN_CELLS = 12        # 至少这么多格同时变，才算一次变化（�
 _WATCH = {
     'thread': None, 'stop': None, 'source': 'screen', 'fps': 5,
     'frame': None, 'source_name': None, 'pending': [], 'changes': 0,
-    'last_change': 0.0, 'error': None,
+    'last_change': 0.0, 'error': None, 'generation': 0,
 }
 
 
@@ -541,8 +577,12 @@ def _diff_rects(prev, cur):
 
 def watch_stop(_body=None):
     stop = _WATCH.get('stop')
+    thread = _WATCH.get('thread')
     if stop is not None:
         stop.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=1.0)
+    _WATCH['generation'] = _WATCH.get('generation', 0) + 1
     _WATCH['stop'] = None
     _WATCH['thread'] = None
     return {'ok': True, 'was': bool(stop)}
@@ -550,6 +590,7 @@ def watch_stop(_body=None):
 
 def watch_start(body):
     watch_stop()
+    generation = _WATCH['generation'] = _WATCH.get('generation', 0) + 1
     source = body.get('source', 'screen')
     fps = float(body.get('fps') or 5)
     fps = max(0.5, min(10.0, fps))
@@ -567,6 +608,9 @@ def watch_start(body):
             try:
                 img, desc, name = resolve_source(source)
                 sig = _signature(img)
+                # 旧代线程收尾时别再写 _WATCH（start 的 watch_stop 已把它 stop 掉）
+                if _WATCH.get('generation') != generation or stop.is_set():
+                    break
                 rects = _diff_rects(prev, sig)
                 if rects:
                     _WATCH['pending'] = (rects + _WATCH['pending'])[:4]
@@ -588,8 +632,8 @@ def watch_start(body):
 
 def watch_status(_body=None):
     stop = _WATCH.get('stop')
-    running = bool(stop is not None and not stop.is_set())
     deadline = _WATCH.get('deadline') or 0
+    running = bool(stop is not None and not stop.is_set() and time.time() < deadline)
     return {
         'ok': True,
         'running': running,

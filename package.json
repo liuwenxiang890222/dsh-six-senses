@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-six-senses",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "private": true,
-  "description": "六识：眼、耳、鼻、舌、身、意。耳识用本地 SenseVoice，说用系统 SAPI；一个插件一张卡。",
+  "description": "六识：眼（屏幕 OCR/像素/找字/变化/锚点）、耳（SenseVoice 听 + 实时语音）、身（SendInput 键鼠 + 轨迹）、声音（溯之音）；鼻舌留位等硬件，意是 agent 自己。",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -14,13 +14,17 @@
   "files": [
     "index.js",
     "client.js",
-    "speak.ps1",
     "listen.ps1",
     "sidecar",
+    "voice",
+    "tools",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
-    "icon.svg"
+    "icon.svg",
+    "README.md",
+    "DEPLOY.md",
+    "requirements-windows.txt"
   ],
   "dsh": {
     "bundle": {

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Six senses",
-    "description": "Eye, ear, nose, tongue, body, mind as cards in one plugin. Only hearing works today.",
+    "description": "One plugin for the six senses: eye reads the screen, ear listens and talks in real time, body drives low-level mouse/keyboard. Nose and tongue wait for hardware; mind is the agent itself.",
     "detail": "docs/DETAIL.md"
   }
 }
