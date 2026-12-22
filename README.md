@@ -7,7 +7,7 @@
 | **眼识** | 可用 | Windows OCR 读字、像素采样、找字定位、截屏、变化监视、窗口列表；听声时自动存 `voice_anchor`（截图 + 前台窗口 + OCR） |
 | **耳识** | 可用 | SenseVoice 离线转写；`voice_live` 实时听（VAD、半句、会等、插话打断、回声门控）；`voice_conversation` 自动多轮 |
 | **身识** | 可用 | 手和脚都归这里：`hands_act` 用 Windows `SendInput` 模拟键鼠（点击/右键/滚轮/拖拽/移动/键入/组合键/提窗），鼠标带缓动轨迹 |
-| **声音** | 可用 | 嘴/表达，不是第六识：本地溯之音（FS2 + ONNX 声码器），逐句流式合成 |
+| **声音** | 可用 | 嘴/表达，不是第六识：`voice_speak` 主会话默认 **Xiaoyi 自然少女声（Edge TTS）**，`voice:"sub"` 走旧的本地溯之音机械声；**双轨可同时说话**、插话同停 |
 | **鼻识 / 舌识** | 等硬件 | 没有嗅觉/味觉传感器，先留位，不假装有 |
 | **意识** | 就是你 | 思考、判断、记忆是 agent 自己 |
 
@@ -33,11 +33,12 @@
 - OCR 会认错个别字；`senses_read consensus=true` 用双遍一致度当 reference。
 - 模型：SenseVoice/Silero 按官方下载；溯之音需下载 466MB 官方 FS2 权重（`voice/fetch_models.ps1`）；小的声码器与语气权重已随仓库。
 - 日志含 partial/final 文本：`%TEMP%\six-senses-live.log`、`%TEMP%\six-senses-preview.log`、`~/.dsh/plugin-data/dsh-six-senses/shots\`；对外演示前清。
-- 无热键/按钮入口；需要 agent 调 `voice_live`/`voice_conversation`。一次最多 10 轮 / 600 秒，不是无限常驻。
+- 无热键/按钮入口；需要 agent 调 `voice_live`/`voice_conversation`。`voice_live` 单次默认听 30 分钟（`maxSeconds` 可调，最长 1800 秒），到点自动停；`voice_conversation` 一次最多 10 轮 / 600 秒。要长时间陪小朋友聊天，荐用独立 `voice-ears` 子代理：见 [docs/VOICE-EARS.md](docs/VOICE-EARS.md)。
 
 ## 文档
 
 - [DEPLOY.md](DEPLOY.md) — 新机部署说明书（agent 可执行）
 - [docs/DETAIL.md](docs/DETAIL.md) — 六识别总览
 - [docs/EYE-HANDS-POLISH.md](docs/EYE-HANDS-POLISH.md) — 眼识/身识打磨记录
+- [docs/VOICE-EARS.md](docs/VOICE-EARS.md) — 小朋友语音陪聊子代理：声线双轨、voice_owner 主权切换、值守与信号
 - `docs/VOICE-PLAN.md`、`docs/EYE-PLAN.md` — 历史设计稿（已实现）

@@ -21,7 +21,7 @@
 ## 耳识 · 听（可用）
 
 - `senses_listen`：短听（`seconds` 秒），默认 `source=mic`，也可 `source=system` 听系统环回。本地 SenseVoice，离线；侧车不可用退 Windows 中文识别器。静音返回空（近静音过滤，模型在纯静音上会胡编）。
-- `voice_live`：**实时耳朵**。start 后常听；VAD 判开口/说完，约每 0.3 秒刷 partial；语义等待（说「…然后」停一下不抢话）；你插话约 **0.44s** 停当前朗读；外放自回声用 partial↔朗读文本相似度门控忽略，回声 final 也过滤；每次开口记录 `voice_anchor`。默认 mic，测试可用 system。stop 收耳。
+- `voice_live`：**实时耳朵**。start 后常听，**单次默认 1800 秒（30 分钟，`maxSeconds` 15–1800 可调）**，poll 摘要会报「本次耳朵还剩 mm:ss」；到点 `expired` 自动停，剩得不多时再 start 续耳。VAD 判开口/说完，约每 0.3 秒刷 partial；语义等待（说「…然后」停一下不抢话）；你插话约 **0.44s** 停当前朗读；外放自回声用 partial↔朗读文本相似度门控忽略，回声 final 也过滤，poll 摘要会把像回声的 final 标成「已忽略」；每次开口记录 `voice_anchor`。默认 mic，测试可用 system。stop 收耳。长时间陪小朋友聊天用独立 `voice-ears` 子代理，见 `docs/VOICE-EARS.md`。
 - 对话回路：`voice_chat`（单轮）→ `voice_conversation`（多轮，带最近4轮上下文，自动等 final → LLM → 逐句 TTS → 再等；说完说「停/停下/别说了/结束」提前收，默认结束后自动关耳）。
 - 模型：SenseVoice 本地转写；默认 LLM 当前为 `deepseek-account/deepseek-flash`。听写不等于事实，引用时要说「听到」。
 
@@ -31,8 +31,8 @@
 
 `senses`里这张卡叫「声音」，但它**不是第六识，是表达**。
 
-- `voice_speak`：溯之音·语气谱（本地 FS2 声学模型 + AISHELL 语气小模型 + ONNX 声码器，CPU 常驻）。首次约10秒启动，热态一句约2秒。`wait=false` 立即返回；新调用打断上一句。
-- `voice_stop`：停当前这句。
+- `voice_speak`：**双轨**。默认 `voice:"main"` = 大肥鱼新声线：Edge TTS **Xiaoyi 自然少女声**（`zh-CN-XiaoyiNeural`，+6%），句级流式合成，需联网；`voice:"sub"` = 旧溯之音·语气谱机械声（本地 FS2 + ONNX，首次约10秒、热态约2秒），留给 `voice-ears` 子代理专用。两轨可同时播、互不打断；同一轨新句打断该轨上一句。`wait=false` 立即返回。
+- `voice_stop`：两轨一起停当前朗读。
 - 流式：`voice_chat` / `voice_conversation` 把 LLM 的 token 按句切，边生成边合成；读流和播放并发，句间无缝。
 - 边界：short 答的 TTS 首声还是 ~2s；不是无限常驻；语音错误/空回复有口头兜底。
 

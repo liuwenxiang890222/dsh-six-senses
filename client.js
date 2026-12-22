@@ -54,8 +54,8 @@ window.__ModuleLoader__.load({
         }),
 
         h(Card, {
-          title: '声音', status: '溯之音', tone: 'on',
-          desc: '嘴/表达，不是第六识。溯之音·语气谱：本地 FS2 + ONNX 声码器，语气来自 AISHELL 的时长/F0 小模型。CPU 常驻，热态一句约 2 秒；支持逐句流式合成与打断。',
+          title: '声音', status: '双轨', tone: 'on',
+          desc: '嘴/表达，不是第六识。主会话默认 Xiaoyi 自然少女声（Edge TTS）；voice:"sub" 走旧溯之音机械声给子代理。双轨可同时出声、互不打断；插话/voice_stop 两轨一起停。',
         }),
 
         h(Card, {

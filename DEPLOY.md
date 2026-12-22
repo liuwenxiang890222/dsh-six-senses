@@ -52,7 +52,11 @@ Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-m
 `SIX_SENSES_MODEL_DIR=<...>\sensevoice-onnx`、`SIX_SENSES_VAD_MODEL=<...>\silero_vad.onnx`。
 没装模型时 `senses_listen` 会退 Windows 内置中文识别器（`voice_live` 则不可用），这是降级不是完整状态。
 
-### 2.2 声音（溯之音 TTS，可选但 `voice_speak` 必需）
+### 2.2 声音：主声线 Edge TTS（默认）＋子声线溯之音（可选）
+
+**主声线（默认 `voice_speak`）**：Edge TTS `zh-CN-XiaoyiNeural`（+6%），由系统 Python 的 `edge-tts==7.4.2`（第 1 节依赖已含）联网合成，**不需要**下面的本地模型/venv。验证：`python -m edge_tts --list-voices` 能出中文列表 → 有网可用。
+
+**子声线（`voice_speak voice:"sub"`）**：旧溯之音机械声，留给 `voice-ears` 子代理；需要下面这些本地模型和 venv。
 
 小权重（5MB 声码器 + 0.8MB 语气权重）已在本仓库 `voice/models/`。还差 FS2 官方预训练模型（466MB，**不随 git**）：
 
@@ -69,7 +73,8 @@ python -m venv voice\venv-ps
 .\voice\venv-ps\Scripts\python.exe -m pip install -r voice\requirements-ps.txt
 ```
 
-可选覆盖：`DSH_SIX_SENSES_PROSODY_PY`=语音 venv 的 python；`DSH_SIX_SENSES_PROSODY_DAEMON`=voice_daemon.py 路径；
+可选覆盖：`DSH_SIX_SENSES_MAIN_VOICE`（默认 `zh-CN-XiaoyiNeural`）/`DSH_SIX_SENSES_MAIN_RATE`（默认 `+6%`）改主声线；
+`DSH_SIX_SENSES_PROSODY_PY`=语音 venv 的 python；`DSH_SIX_SENSES_PROSODY_DAEMON`=voice_daemon.py 路径；
 `SIX_SENSES_VOICE_MODELS` / `SIX_SENSES_PROSODY_WEIGHTS` / `SIX_SENSES_PROSODY_VOCAB` 可覆盖模型位置。
 默认就是本仓库 `voice/`。
 
@@ -93,7 +98,9 @@ python -m venv voice\venv-ps
 2. `senses_read source:"screen" consensus:true` → 应返回屏幕文字，并显示「两遍一致度 NN%」（耗时约 2 倍）。
 3. `senses_windows q:"记事本"` → 列窗口；`senses_find source:"window:<hwnd>" text:"某词"` → 归一化中心。
 4. `voice_live action:"start"` → 对麦说话 → `voice_live poll waitMs:15000` 应见 `speech_start/endpoint/final`。
-5. `voice_speak text:"六识部署验收"`（需 2.2 已做）→ 听到本地 TTS。
+5. 主声线：`voice_speak text:"六识部署验收" wait:true` → 应返回「朗读完成（Xiaoyi／主声线…）」，听到 Xiaoyi 自然少女声（需 `edge-tts`＋网络）。
+   子声线：`voice_speak voice:"sub" text:"子声线验收" wait:true`（需 2.2 本地模型/venv 已做）→ 听到旧机械声。
+   双轨：先 `voice_speak text:"…" wait:false`，立即 `voice_speak voice:"sub" text:"…" wait:false` → 两个声音同时播、互不打断；`voice_stop` 两条一起停。
 6. `hands_act action:"focus" window:"记事本"`、`hands_act action:"type" window:"记事本" text:"六识 test"` → Notepad 里出现字。
 7. `voice_conversation turns:3 timeoutSec:120` → 应能自动等 final→回复→再等；说完说「停一下」→ `stop-word` 且 `liveClosed:true`。
 
@@ -102,6 +109,8 @@ python -m venv voice\venv-ps
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `DSH_SIX_SENSES_PYTHON` | 自动找 LocalAppData Python311/312/310 | 系统 Python（眼识/手/耳识侧车） |
+| `DSH_SIX_SENSES_MAIN_VOICE` | `zh-CN-XiaoyiNeural` | 主声线（Edge TTS）的 voice |
+| `DSH_SIX_SENSES_MAIN_RATE` | `+6%` | 主声线语速 |
 | `DSH_SIX_SENSES_PROSODY_PY` | 仓库 `voice\venv-ps\Scripts\python.exe` | 溯之音 TTS venv |
 | `DSH_SIX_SENSES_PROSODY_DAEMON` | 仓库 `voice\voice_daemon.py` | 语气 daemon |
 | `SIX_SENSES_MODEL_DIR` | `%USERPROFILE%\.dsh\speech-to-text\sensevoice\models\sensevoice-onnx` | SenseVoice |
@@ -112,7 +121,8 @@ python -m venv voice\venv-ps
 ## 6. 常见卡点
 
 - **没读到字**：Windows 语言选项里要有「中文(简体)」且 OCR 可用；先 `senses_read source:file:...` 验证。
-- **语音不出来**：看有没有 `voice\models\...\snapshot_iter_76000.pdz`、`voice\venv-ps\Scripts\python.exe`；确认 `voice\venv-ps\Scripts\python.exe voice\voice_daemon.py` 能启动（首次加载约 10s）。
+- **主声线不来（默认 Xiaoyi）**：确认系统 Python 已装 `edge-tts` 且有网络：`python -m edge_tts --list-voices`；`voice_speak wait:true` 会显示 Edge TTS 的失败原因。
+- **子声线不来（voice:"sub"）**：看有没有 `voice\models\...\snapshot_iter_76000.pdz`、`voice\venv-ps\Scripts\python.exe`；确认 `voice\venv-ps\Scripts\python.exe voice\voice_daemon.py` 能启动（首次加载约 10s）。
 - **听不到**：先 `voice_live stop`，再 start；别与 `senses_listen` 同时用；确认设备列表里有默认麦克风。
 - **手没动成**：返回会带失败原因；管理员窗口可能受 UIPI 限制（非提权进程无法输入）。
 - **日志**：`%TEMP%\six-senses-live.log`（耳识事件）、`%TEMP%\six-senses-preview.log`（TTS/打断）、`%TEMP%\six-senses-voice-server.err.log`；截图在 `%USERPROFILE%\.dsh\plugin-data\dsh-six-senses\shots\`。

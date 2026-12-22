@@ -258,6 +258,7 @@ class LiveEar:
                 "phase": self.phase,
                 "turnId": self.turn_id,
                 "startedAt": self.started_at,
+                "maxSeconds": float(self._options.get("maxSeconds") or 0) if self.active else 0,
                 "speechStartedAt": self.speech_started_at,
                 "lastSpeechAt": self.last_speech_at,
                 "endpointAt": self.endpoint_at,

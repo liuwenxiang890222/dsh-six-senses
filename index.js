@@ -264,8 +264,46 @@ const MAX_CHARS = 4000
 const devicesCache = { at: 0, data: null }
 const DEVICES_TTL = 30 * 1000
 
-/** 当前这句。同一时刻只留一个。 */
-let current = null
+/**
+ * 双轨 TTS：
+ *   legacy = 溯之音（原机械声，留给 voice-ears 子代理）
+ *   main   = Xiaoyi 自然少女声（主会话的声线，Edge TTS）
+ * 同一轨上新的一句打断上一句；两轨之间可以同时播放、互不打断。
+ */
+const speechTracks = { legacy: null, main: null }
+// 每次 start 领一张票；await 回来若票已过期就放弃，避免旧调用覆盖新调用。
+const speechStartTickets = { legacy: 0, main: 0 }
+
+function latestSpeechToken() {
+  let latest = null
+  for (const token of Object.values(speechTracks)) {
+    if (token && (!latest || token.id > latest.id)) latest = token
+  }
+  return latest
+}
+
+function hasActiveSpeech() { return latestSpeechToken() !== null }
+
+function killSpeechToken(token) {
+  if (!token) return
+  for (const child of [token.child, token.synthChild]) {
+    if (child && child.exitCode === null) {
+      try { child.kill() } catch { /* 已经退了 */ }
+    }
+  }
+}
+
+function stopSpeechTrack(track) {
+  const token = speechTracks[track]
+  if (!token) return
+  speechTracks[track] = null
+  killSpeechToken(token)
+}
+
+/** 全收：voice_stop / 真人插话打断 / 面板停止。 */
+function killCurrent() {
+  for (const track of Object.keys(speechTracks)) stopSpeechTrack(track)
+}
 
 /** 语音侧车进程（SenseVoice）。只留一个。 */
 let sidecar = null
@@ -280,6 +318,8 @@ let recentSpoken = [] // 最近 TTS 念过的句子：waitForNextLiveFinal 用�
 let voiceAnchors = [] // 听声看人：每一次 speech_start 抓一张屏 + 前台窗口 + OCR，final 回来再贴上「说了什么」
 let voiceAnchorSeq = 0
 let voiceAnchorBusy = false
+const VOICE_LIVE_DEFAULT_SECONDS = 1800
+const VOICE_LIVE_MAX_SECONDS = 1800
 
 /** 面板可调的设置。落盘到 plugin-data，重启不丢。 */
 const DEFAULT_SETTINGS = {
@@ -356,18 +396,14 @@ function applySettingsPatch(patch = {}) {
   return { ...settings }
 }
 
-function killCurrent() {
-  if (current && current.child && current.child.exitCode === null) {
-    try { current.child.kill() } catch { /* 已经退了 */ }
-  }
-  current = null
-}
-
 // —— 语气谱引擎（实验）：常驻的 FS2 + ONNX 声码器进程 ————————————————
 let prosodyProc = null
 let prosodyReady = null
 const prosodyQueue = []
 let lastProsodyError = null
+// 主会话（大肥鱼）的声线：Edge TTS。子代理默认继续走 legacy 的溯之音机械声。
+const MAIN_VOICE = process.env.DSH_SIX_SENSES_MAIN_VOICE || 'zh-CN-XiaoyiNeural'
+const MAIN_VOICE_RATE = process.env.DSH_SIX_SENSES_MAIN_RATE || '+6%'
 const PROSODY_START_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_SIX_SENSES_PROSODY_START_TIMEOUT_MS) || 20_000)
 const PROSODY_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.DSH_SIX_SENSES_PROSODY_REQUEST_TIMEOUT_MS) || 60_000)
 
@@ -506,22 +542,29 @@ async function runSpeechProsody({ text, wait = false, volume = settings.volume }
   }
   const chunks = splitSpeechChunks(text)
   log(`start textLen=${text.length} chunks=${chunks.length}`)
-  killCurrent()
+  const ticket = ++speechStartTickets.legacy
+  stopSpeechTrack('legacy')
   const gain = String(Math.max(0, Math.min(1.5, Number(volume) / 100)))
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-six-senses-prosody-'))
+  if (ticket !== speechStartTickets.legacy) {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    return -1
+  }
+  // 两次调用几乎同时到达时，较老的调用可能在 await 期间已经登记过了。
+  stopSpeechTrack('legacy')
   const token = { id: ++speechSeq, child: null, dir, startedAt: Date.now(), text }
   if (String(text || '').trim()) {
     recentSpoken.push({ text: String(text), at: Date.now() })
     if (recentSpoken.length > 12) recentSpoken.splice(0, recentSpoken.length - 12)
   }
-  current = token
+  speechTracks.legacy = token
   const cleanup = () => rm(dir, { recursive: true, force: true }).catch(() => {})
   const startedAt = Date.now()
   const run = (async () => {
     lastProsodyError = null
     try {
       await ensureProsody()
-      if (current !== token) { await cleanup(); return -1 }
+      if (speechTracks.legacy !== token) { await cleanup(); return -1 }
       // 一个常驻 playing 进程吃所有块：不再每块新起 Python（省 ~300ms 的启动缝）。
       // 先把它拉起来并发 ready，与第一块合成并行；块文件一到就排队播。
       const player = spawn(pythonPath(), [STREAM_PLAYER, '--gain', gain], {
@@ -554,7 +597,7 @@ async function runSpeechProsody({ text, wait = false, volume = settings.volume }
       let pending = prosodyRequest({ text: chunks[0], out: path.join(dir, 'say_0.wav') })
       for (let i = 0; i < chunks.length; i++) {
         const res = await pending
-        if (current !== token) { try { player.kill() } catch { /* */ } await cleanup(); return -1 }
+        if (speechTracks.legacy !== token) { try { player.kill() } catch { /* */ } await cleanup(); return -1 }
         if (!res.ok) {
           lastProsodyError = String(res.error || '语气谱合成失败')
           log(`synth fail chunk=${i} ${res.error || ''}`)
@@ -578,21 +621,191 @@ async function runSpeechProsody({ text, wait = false, volume = settings.volume }
       const exitCode = await exitPromise
       reader.close()
       token.child = null
-      if (current !== token) { log(`interrupted during playback`); await cleanup(); return -1 }
+      if (speechTracks.legacy !== token) { log(`interrupted during playback`); await cleanup(); return -1 }
       if (exitCode !== 0) {
         lastProsodyError = `播放器退出码 ${exitCode}`
         log(`player exit=${exitCode}`)
         await cleanup()
         return exitCode
       }
-      current = null
+      if (speechTracks.legacy === token) speechTracks.legacy = null
       log(`done ms=${Date.now() - startedAt}`)
       await cleanup()
       return 0
     } catch (error) {
       lastProsodyError = String(error?.message ?? error)
       log(`error ${error?.message || error}`)
-      if (current === token) current = null
+      if (speechTracks.legacy === token) speechTracks.legacy = null
+      await cleanup()
+      return -1
+    }
+  })()
+  if (!wait) {
+    run.catch(() => {})
+    return null
+  }
+  return run
+}
+
+/**
+ * 调 edge-tts 合成一个句子到 outFile（mp3）。返回 {child, promise}。
+ * 独立成一个子进程：主声线失败/超时不会拖垮旧的溯之音声线。
+ */
+function startEdgeTts(text, outFile, timeoutMs = 45_000) {
+  let child = null
+  try {
+    child = spawn(pythonPath(), [
+      '-m', 'edge_tts',
+      '--voice', MAIN_VOICE,
+      `--rate=${MAIN_VOICE_RATE}`,
+      '--text', String(text),
+      '--write-media', outFile,
+    ], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    })
+  } catch (error) {
+    return { child: null, promise: Promise.resolve({ ok: false, error: String(error?.message ?? error) }) }
+  }
+  let stderr = ''
+  if (child.stderr) child.stderr.on('data', (chunk) => { if (stderr.length < 1800) stderr += chunk.toString() })
+  const promise = new Promise((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill() } catch { /* */ }
+      resolve({ ok: false, error: `Edge TTS 合成超时（${Math.round(timeoutMs / 1000)}s）` })
+    }, timeoutMs)
+    child.once('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ ok: false, error: `Edge TTS 启动失败：${String(error?.message ?? error)}` })
+    })
+    child.once('exit', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(code === 0 ? { ok: true } : { ok: false, error: `Edge TTS 退出码 ${code}${stderr ? '：' + stderr.trim().slice(-500) : ''}` })
+    })
+  })
+  return { child, promise }
+}
+
+/**
+ * 主会话的 Xiaoyi 声线（Edge TTS，自然少女声）。和 legacy 的溯之音是两条独立轨：
+ *   - 同一条 main 轨的新调用会打断上一条主声线；
+ *   - 正在播的 legacy（子代理陪聊）不受影响，可以同时说话；
+ *   - 真人插话 / voice_stop 时由 killCurrent() 把两轨一起停。
+ * 文本仍按旧引擎的 splitSpeechChunks 分块，边合成边播，降低首声延迟。
+ */
+async function runSpeechMain({ text, wait = false, volume = settings.volume }) {
+  const log = (msg) => {
+    try {
+      appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
+        `${new Date().toISOString()} xiaoyi: ${msg}\n`)
+    } catch { /* log only */ }
+  }
+  const chunks = splitSpeechChunks(text)
+  log(`start textLen=${text.length} chunks=${chunks.length} voice=${MAIN_VOICE} rate=${MAIN_VOICE_RATE}`)
+  const ticket = ++speechStartTickets.main
+  stopSpeechTrack('main')
+  const gain = String(Math.max(0, Math.min(1.5, Number(volume) / 100)))
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dsh-six-senses-xiaoyi-'))
+  if (ticket !== speechStartTickets.main) {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    return -1
+  }
+  // 两次调用几乎同时到达时，较老的调用可能在 await 期间已经登记过了。
+  stopSpeechTrack('main')
+  const token = { id: ++speechSeq, child: null, synthChild: null, dir, startedAt: Date.now(), text, track: 'main' }
+  if (String(text || '').trim()) {
+    recentSpoken.push({ text: String(text), at: Date.now() })
+    if (recentSpoken.length > 12) recentSpoken.splice(0, recentSpoken.length - 12)
+  }
+  speechTracks.main = token
+  const cleanup = () => rm(dir, { recursive: true, force: true }).catch(() => {})
+  const startedAt = Date.now()
+  const run = (async () => {
+    let player = null
+    try {
+      player = spawn(pythonPath(), [STREAM_PLAYER, '--gain', gain], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+      })
+      token.child = player
+      let firstAudioAt = null
+      let chunksDone = 0
+      const exitPromise = new Promise((resolve) => {
+        player.once('error', () => resolve(-1))
+        player.once('exit', (value) => resolve(value ?? -1))
+      })
+      const reader = createInterface({ input: player.stdout })
+      reader.on('line', (line) => {
+        let ev
+        try { ev = JSON.parse(line) } catch { return }
+        if (ev.event === 'start') {
+          if (firstAudioAt === null) {
+            firstAudioAt = Number(ev.at) || Date.now()
+            log(`first_audio_ms=${firstAudioAt - startedAt}`)
+          }
+        } else if (ev.event === 'done') {
+          chunksDone += 1
+          log(`chunk done n=${chunksDone} at_ms=${(Number(ev.at) || Date.now()) - startedAt}`)
+        } else if (ev.event === 'error') {
+          log(`player chunk error ${ev.error || ''}`)
+        }
+      })
+      const beginSynth = (i) => {
+        const job = startEdgeTts(chunks[i], path.join(dir, `say_${i}.mp3`))
+        token.synthChild = job.child
+        return job
+      }
+      let pending = beginSynth(0)
+      for (let i = 0; i < chunks.length; i++) {
+        const res = await pending.promise
+        if (speechTracks.main !== token) { try { player.kill() } catch { /* */ } await cleanup(); return -1 }
+        token.synthChild = null
+        if (!res.ok) {
+          lastProsodyError = String(res.error || 'Edge TTS 合成失败')
+          log(`synth fail chunk=${i} ${res.error || ''}`)
+          try { player.kill() } catch { /* */ }
+          if (speechTracks.main === token) speechTracks.main = null
+          await cleanup()
+          return 1
+        }
+        log(`synth ok chunk=${i}/${chunks.length} ready_ms=${Date.now() - startedAt}`)
+        try {
+          player.stdin.write(JSON.stringify({ file: path.join(dir, `say_${i}.mp3`) }) + '\n')
+        } catch (error) { log(`stdin write error ${error?.message || error}`) }
+        if (i + 1 < chunks.length) pending = beginSynth(i + 1)
+      }
+      try {
+        player.stdin.write('{"action":"quit"}\n')
+        player.stdin.end()
+      } catch { /* 可能已经退了 */ }
+      const exitCode = await exitPromise
+      reader.close()
+      token.child = null
+      if (speechTracks.main !== token) { log('interrupted during playback'); await cleanup(); return -1 }
+      if (exitCode !== 0) {
+        lastProsodyError = `Xiaoyi 播放器退出码 ${exitCode}`
+        log(`player exit=${exitCode}`)
+        speechTracks.main = null
+        await cleanup()
+        return exitCode
+      }
+      speechTracks.main = null
+      log(`done ms=${Date.now() - startedAt}`)
+      await cleanup()
+      return 0
+    } catch (error) {
+      lastProsodyError = String(error?.message ?? error)
+      log(`error ${error?.message || error}`)
+      if (player) { try { player.kill() } catch { /* */ } }
+      if (speechTracks.main === token) speechTracks.main = null
       await cleanup()
       return -1
     }
@@ -893,19 +1106,29 @@ function startLiveWatcher(initialSeq = 0) {
         livePollSeq = ev.seq
         if (ev.type === 'speech_start') void captureVoiceAnchor(ev)
         else if (ev.type === 'final') attachAnchorFinal(ev.turnId, ev.text)
-        if (ev.type === 'speech_start' && current && current.startedAt && ev.at >= current.startedAt) {
-          liveBargeCandidate = { token: current, at: Date.now(), speechAt: ev.at }
+        if (ev.type === 'speech_start') {
+          const active = latestSpeechToken()
+          if (active && active.startedAt && ev.at >= active.startedAt) {
+            liveBargeCandidate = { token: active, at: Date.now(), speechAt: ev.at }
+          }
         }
       }
       if (liveBargeCandidate) {
-        if (!current || current !== liveBargeCandidate.token) {
+        const token = liveBargeCandidate.token
+        const stillActive = token && (speechTracks.legacy === token || speechTracks.main === token)
+        if (!stillActive) {
           liveBargeCandidate = null
         } else {
           const age = Date.now() - liveBargeCandidate.at
           const partial = String(data.partial || '').trim()
-          const spoken = String(current.text || '')
           if (partial) {
-            const likeness = isEchoLike(partial, spoken)
+            const activeTokens = Object.values(speechTracks).filter(Boolean)
+            let likeness = { echo: false, shared: 0, ratio: 0, lenA: echoNormalize(partial).length }
+            for (const activeToken of activeTokens) {
+              const hit = isEchoLike(partial, String(activeToken.text || ''))
+              if (hit.echo) { likeness = hit; break }
+              if (hit.shared > likeness.shared) likeness = hit
+            }
             if (likeness.echo) {
               try {
                 appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
@@ -915,7 +1138,7 @@ function startLiveWatcher(initialSeq = 0) {
             } else if (likeness.lenA >= 4 && age >= 120) {
               try {
                 appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
-                  `${new Date().toISOString()} prosody: barge_in after ${Date.now() - current.startedAt}ms shared=${likeness.shared} ratio=${likeness.ratio.toFixed(2)}\n`)
+                  `${new Date().toISOString()} prosody: barge_in after ${Date.now() - token.startedAt}ms shared=${likeness.shared} ratio=${likeness.ratio.toFixed(2)}\n`)
               } catch { /* log only */ }
               killCurrent()
               liveBargeCandidate = null
@@ -925,7 +1148,7 @@ function startLiveWatcher(initialSeq = 0) {
             // partial 太短或没等到：宁可让真人能打断（旧行为兜底）
             try {
               appendFileSync(path.join(os.tmpdir(), 'six-senses-preview.log'),
-                `${new Date().toISOString()} prosody: barge_late_decision after ${Date.now() - current.startedAt}ms\n`)
+                `${new Date().toISOString()} prosody: barge_late_decision after ${Date.now() - token.startedAt}ms\n`)
             } catch { /* log only */ }
             killCurrent()
             liveBargeCandidate = null
@@ -943,12 +1166,25 @@ function summarizeLiveSnapshot(data) {
   const lines = []
   const active = data.active ? '在听' : '没开'
   lines.push(`实时耳朵：${active}（${data.phase || 'idle'}）${data.error ? ' 错误：' + data.error : ''}`)
+  if (data.active && data.startedAt && data.maxSeconds) {
+    const leftMs = Math.max(0, Number(data.startedAt) + Number(data.maxSeconds) * 1000 - Date.now())
+    const left = Math.ceil(leftMs / 1000)
+    lines.push(`· 本次耳朵还剩 ${Math.floor(left / 60)}分${String(left % 60).padStart(2, '0')}秒；到点会自动停，剩得不多时再 voice_live start 续耳`)
+  }
   for (const ev of Array.isArray(data.events) ? data.events : []) {
     if (ev.type === 'speech_start') lines.push(`· 开口（turn ${ev.turnId ?? '?'}）`)
     else if (ev.type === 'turn_hold') lines.push(`· 疑似没说完，先等 ${ev.holdMs ?? '?'}ms（${ev.reason || ''}）`)
     else if (ev.type === 'turn_resume') lines.push('· 又开口了，继续听')
     else if (ev.type === 'endpoint') lines.push('· 判定说完，开始转写')
-    else if (ev.type === 'final') lines.push(`· 说完：${ev.text || '（没转出字）'}（转写 ${ev.asrAfterEndpointMs ?? '?'}ms）`)
+    else if (ev.type === 'final') {
+      const text = String(ev.text || '')
+      const now = Date.now()
+      recentSpoken = recentSpoken.filter((s) => now - s.at < 25000)
+      const echo = text && recentSpoken.some((s) => isEchoLike(text, s.text).echo)
+      lines.push(echo
+        ? `· 说完：${text}（像是大肥鱼自己刚念过的回声，已忽略；这不一定是小观众说的）`
+        : `· 说完：${text || '（没转出字）'}（转写 ${ev.asrAfterEndpointMs ?? '?'}ms）`)
+    }
     else if (ev.type === 'expired') lines.push('· 到时自动停')
     else if (ev.type === 'stopped') lines.push('· 已停止')
   }
@@ -1019,8 +1255,8 @@ function takeSpeakablePiece(buffer) {
 
 /**
  * 语音回合的「脑子」：把用户话交给默认 LLM，流式取 text-delta，
- * 每凑出一句就 await runSpeechProsody(该句, wait=true) 让它马上开念。
- * 等待播放时若被 barge-in（current 被 kill），runSpeechProsody 返回 -1 → abort LLM。
+ * 每凑出一句就 await 选中的声轨（默认 main=Xiaoyi；可 voice:"sub"）让它马上开念。
+ * 等待播放时若被 barge-in（对应轨被 kill），runner 返回 -1 → abort LLM。
  */
 async function voiceChatReply(ctx, userText, opts = {}) {
   const llm = ctx.get('llm')
@@ -1030,6 +1266,7 @@ async function voiceChatReply(ctx, userText, opts = {}) {
   const model = opts.model || selection.model || 'deepseek-flash'
   const maxTokens = Math.max(16, Math.min(400, Number(opts.maxTokens) || 120))
   const speak = opts.speak !== false
+  const voiceTrack = opts.voice === 'sub' ? 'sub' : 'main'
   const controller = new AbortController()
   const baseSystem = '你是溯，用口语、短句直接回答。不要用 Markdown、列表、表情符号或括号动作；尽量两句话以内。'
   const historyText = String(opts.historyText || '').trim()
@@ -1074,7 +1311,9 @@ async function voiceChatReply(ctx, userText, opts = {}) {
       if (firstSpeakAt === null) firstSpeakAt = Date.now()
       spokenPieces += 1
       if (!speak) continue
-      const code = await runSpeechProsody({ text: piece, wait: true, volume: settings.volume })
+      const code = voiceTrack === 'sub'
+        ? await runSpeechProsody({ text: piece, wait: true, volume: settings.volume })
+        : await runSpeechMain({ text: piece, wait: true, volume: settings.volume })
       if (code !== 0) {
         interrupted = true
         speechQueue.length = 0
@@ -1144,9 +1383,11 @@ async function voiceChatReply(ctx, userText, opts = {}) {
 }
 
 /** LLM 出错/空回复时的口头兜底（不放任用户只看到一行 JSON 干等）。 */
-async function speakVoiceErrorFallback() {
+async function speakVoiceErrorFallback(voice = 'main') {
   try {
-    await runSpeechProsody({ text: '我这边卡了一下，你再说一遍好吗？', wait: false, volume: settings.volume })
+    const text = '我这边卡了一下，你再说一遍好吗？'
+    if (voice === 'sub') await runSpeechProsody({ text, wait: false, volume: settings.volume })
+    else await runSpeechMain({ text, wait: false, volume: settings.volume })
   } catch { /* 连 TTS 也坏了就没办法了 */ }
 }
 
@@ -1206,7 +1447,10 @@ export function apply(ctx) {
               ok: true,
               settings: { ...settings },
               devices,
-              speaking: current !== null,
+              speaking: hasActiveSpeech(),
+              speakingTracks: Object.fromEntries(Object.entries(speechTracks).map(([name, token]) => [
+                name, token ? { id: token.id, text: String(token.text || '').slice(0, 40) } : null,
+              ])),
               monitoring: Boolean(devices?.monitoring),
               hearing: {
                 engine: health?.ok ? 'sensevoice' : 'sapi',
@@ -1322,7 +1566,7 @@ export function apply(ctx) {
             return send(200, { ok: true, heard })
           }
           if (action === 'stop') {
-            const was = current !== null
+            const was = hasActiveSpeech()
             killCurrent()
             return send(200, { ok: true, was })
           }
@@ -1336,7 +1580,7 @@ export function apply(ctx) {
 
   ctx.tools.register(textTool({
     name: 'voice_speak',
-    description: '声音 · 溯之音（嘴/表达，不是第六识）：本地 FS2 声学模型 + AISHELL 语气小模型 + ONNX 声码器，CPU 常驻。首次启动约10秒，热态一句约2秒；wait=false 立即返回，新调用打断上一句。',
+    description: '声音（嘴/表达，不是第六识）：默认 voice="main" 是大肥鱼的新声线——Edge TTS Xiaoyi 自然少女声（zh-CN-XiaoyiNeural，+6%），在线合成；voice="sub" 是留给 voice-ears 子代理的原溯之音机械声（本地 FS2 + AISHELL 语气谱 + ONNX，首次约10秒、热态约2秒）。main 和 sub 是两条可同时播放的独立声轨，互不打断；同一声轨上新调用打断上一句。wait=false 立即返回、true 等播完。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1344,6 +1588,7 @@ export function apply(ctx) {
         text: { type: 'string', description: 'What to say. Plain text; punctuation drives pauses.' },
         volume: { type: 'number', description: 'Loudness 0-100. Defaults to the panel setting.' },
         wait: { type: 'boolean', description: 'Wait until the sentence finishes before returning. Default false.' },
+        voice: { type: 'string', enum: ['main', 'sub'], description: '声线：main（默认，大肥鱼的 Xiaoyi 自然少女声，Edge TTS）；sub（voice-ears 子代理用的旧溯之音机械声）。两轨可以同时出声。' },
       },
       required: ['text'],
     },
@@ -1353,10 +1598,13 @@ export function apply(ctx) {
       if (text.length > MAX_CHARS) throw new Error(`一次最多 ${MAX_CHARS} 字，这段是 ${text.length} 字`)
       const volume = args?.volume === undefined ? settings.volume : Math.max(0, Math.min(100, Number(args.volume)))
       const wait = args?.wait === true
-      const code = await runSpeechProsody({ text, volume, wait })
-      if (!wait) return `开始朗读（${text.length} 字）`
+      const voice = args?.voice === 'sub' ? 'sub' : 'main'
+      const code = voice === 'sub'
+        ? await runSpeechProsody({ text, volume, wait })
+        : await runSpeechMain({ text, volume, wait })
+      if (!wait) return `开始朗读（${voice === 'sub' ? '旧声线／子代理' : 'Xiaoyi／主声线'}，${text.length} 字）`
       if (code !== 0) return `朗读失败（code=${code}）${lastProsodyError ? `：${lastProsodyError}` : ''}`
-      return `朗读完成（${text.length} 字）`
+      return `朗读完成（${voice === 'sub' ? '旧声线／子代理' : 'Xiaoyi／主声线'}，${text.length} 字）`
     },
   }))
 
@@ -1742,7 +1990,7 @@ export function apply(ctx) {
     description: '声音 · 打断当前这句朗读。',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     async execute() {
-      const was = current !== null
+      const was = hasActiveSpeech()
       killCurrent()
       return was ? '已停。' : '本来就没在说话。'
     },
@@ -1758,6 +2006,7 @@ export function apply(ctx) {
         action: { type: 'string', enum: ['start', 'poll', 'stop'], description: 'start 开始常听；poll 看新事件/半截；stop 停止。' },
         since: { type: 'integer', description: 'poll 用：从这个事件序号之后看。一般不用填。' },
         source: { type: 'string', enum: ['mic', 'system'], description: 'start 用：mic=用户说话（默认）；system=听电脑正在放的声音（测试/监听见）。' },
+        maxSeconds: { type: 'integer', description: 'start 用：这次耳朵最多听多少秒（15–1800，默认1800＝30分钟）。到时自动停，可在剩余不多时再 start 续耳。' },
         waitMs: { type: 'integer', description: 'poll 用：最多等这么多毫秒，等到一条新的 final（说完）或超时才返回。0=立即返回。' },
       },
       required: ['action'],
@@ -1767,13 +2016,14 @@ export function apply(ctx) {
       if (action === 'start') {
         const health = await ensureSidecar()
         if (!health?.ok) throw new Error('语音侧车没就绪：' + (health?.loadError || '启动失败'))
+        const maxSeconds = Math.max(15, Math.min(VOICE_LIVE_MAX_SECONDS, Math.round(Number(args?.maxSeconds) || VOICE_LIVE_DEFAULT_SECONDS)))
         const data = await liveRequest('/live/start', {
           method: 'POST',
           body: {
             silenceMs: Math.min(settings.silenceMs, 700),
             minSpeechMs: Math.min(120, settings.minSpeechMs),
             partialIntervalMs: 300,
-            maxSeconds: 300,
+            maxSeconds,
             gain: settings.gain,
             inputDevice: settings.inputDevice,
             source: args?.source === 'system' ? 'system' : 'mic',
@@ -1781,9 +2031,10 @@ export function apply(ctx) {
           timeoutMs: 5000,
         })
         liveUiSeq = 0
-        recentSpoken.length = 0
+        // 续耳不丢回声记忆：25秒内刚念过的话仍可用来认出自回声。
+        recentSpoken = recentSpoken.filter((s) => Date.now() - s.at < 25000)
         startLiveWatcher(0)
-        return '实时耳朵开了（最多听 300 秒；不说话不会超时，开口自动判说完）。我在说话时你一开口，我会立刻停。\n' + summarizeLiveSnapshot(data)
+        return `实时耳朵开了（本次最多听 ${maxSeconds} 秒，约 ${Math.floor(maxSeconds / 60)} 分 ${maxSeconds % 60} 秒；到时会自动停，可再 start 续耳；说话自动判说完）。我在说话时你一开口，我会立刻停。\n` + summarizeLiveSnapshot(data)
       }
       if (action === 'stop') {
         let data = null
@@ -1824,6 +2075,7 @@ export function apply(ctx) {
         maxTokens: { type: 'integer', description: '回复上限，默认 120。' },
         speak: { type: 'boolean', description: '是否念出来，默认 true。false 只做 LLM 测试。' },
         model: { type: 'string', description: '可选：临时覆盖默认模型（一般不用填；测试对比用）。' },
+        voice: { type: 'string', enum: ['main', 'sub'], description: '声线：main（默认，Xiaoyi 自然少女声）或 sub（旧溯之音机械声）。' },
       },
     },
     async execute(args) {
@@ -1839,13 +2091,14 @@ export function apply(ctx) {
           maxTokens: args?.maxTokens,
           speak: args?.speak !== false,
           model: args?.model,
+          voice: args?.voice,
         })
       } catch (error) {
-        if (args?.speak !== false) await speakVoiceErrorFallback()
+        if (args?.speak !== false) await speakVoiceErrorFallback(args?.voice)
         throw error
       }
       if (args?.speak !== false && !result.interrupted && (!result.ok || !String(result.reply || '').trim())) {
-        await speakVoiceErrorFallback()
+        await speakVoiceErrorFallback(args?.voice)
       }
       return JSON.stringify(result, null, 2)
     },
@@ -1862,6 +2115,7 @@ export function apply(ctx) {
         timeoutSec: { type: 'integer', description: '总时限秒，10-600，默认120。' },
         maxTokens: { type: 'integer', description: '每轮回复上限，默认120。' },
         closeAfter: { type: 'boolean', description: '结束后自动 voice_live stop（默认 true）；还想接着听就传 false。' },
+        voice: { type: 'string', enum: ['main', 'sub'], description: '声线：main（默认，Xiaoyi 自然少女声）或 sub（旧溯之音机械声）。' },
       },
     },
     async execute(args) {
@@ -1899,11 +2153,11 @@ export function apply(ctx) {
         const historyText = history.slice(-4).map((h) => `用户：${h.heard}\n溯：${h.reply}`).join('\n')
         let r
         try {
-          r = await voiceChatReply(ctx, heard, { maxTokens, historyText })
+          r = await voiceChatReply(ctx, heard, { maxTokens, historyText, voice: args?.voice })
         } catch (error) {
           results.push({ heard, error: String(error?.message || error) })
           stopReason = 'error'
-          await speakVoiceErrorFallback()
+          await speakVoiceErrorFallback(args?.voice)
           break
         }
         results.push({
@@ -1918,7 +2172,7 @@ export function apply(ctx) {
         history.push({ heard, reply: r.reply })
         if (r.error || !String(r.reply || '').trim()) {
           stopReason = 'error'
-          await speakVoiceErrorFallback()
+          await speakVoiceErrorFallback(args?.voice)
           break
         }
       }

@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-six-senses",
-  "version": "0.11.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "六识：眼（屏幕 OCR/像素/找字/变化/锚点）、耳（SenseVoice 听 + 实时语音）、身（SendInput 键鼠 + 轨迹）、声音（溯之音）；鼻舌留位等硬件，意是 agent 自己。",
+  "description": "六识：眼（屏幕 OCR/像素/找字/变化/锚点）、耳（SenseVoice 听 + 实时语音）、身（SendInput 键鼠 + 轨迹）、声音（主声线 Xiaoyi/Edge TTS ＋ 子声线溯之音，双轨可同时播）；鼻舌留位等硬件，意是 agent 自己。",
   "type": "module",
   "exports": {
     ".": "./index.js",
